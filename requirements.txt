@@ -1,6 +1,6 @@
 # Runtime: gateway y servidor HTTP.
-litellm[proxy]==1.83.9
-fastapi==0.124.4
+litellm[proxy]==1.113.4
+fastapi==0.136.3
 httpx==0.28.1
 # Operación: métricas, entorno, YAML, imágenes y firma de APIs CDP.
 psutil>=6.1,<8

@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from importlib.metadata import PackageNotFoundError, version
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
@@ -162,6 +163,8 @@ class GatewayManager:
         self._metric_processes: dict[int, psutil.Process] = {}
         self._ollama_metric_processes: dict[int, psutil.Process] = {}
         self._config_lock = threading.RLock()
+        self._starting = False
+        self._launched_version: str | None = None
         self.runtime_dir.mkdir(exist_ok=True)
 
     def _gateway_access(self) -> dict[str, Any]:
@@ -1027,6 +1030,9 @@ class GatewayManager:
             env["LITELLM_MASTER_KEY"] = master_key
         env.pop("DATABASE_URL", None)
         env["LITELLM_MODE"] = "PRODUCTION"
+        # A cold start in an air-gapped Cloudera deployment must not wait for
+        # upstream retries to fetch model metadata. The wheel ships a snapshot.
+        env.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         env["IA_GATEWAY_ROOT"] = str(self.root)
         # LiteLLM 1.83 does not always propagate a deployment's `ssl_verify:
         # false` to its shared OpenAI/aiohttp client. Communicate only hosts that
@@ -1047,10 +1053,11 @@ class GatewayManager:
             env["IA_GATEWAY_INSECURE_TLS_HOSTS"] = ",".join(insecure_hosts)
         else:
             env.pop("IA_GATEWAY_INSECURE_TLS_HOSTS", None)
-        python_paths = [str(self.runtime_dir), str(self.root)]
-        if env.get("PYTHONPATH"):
-            python_paths.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = os.pathsep.join(python_paths)
+        # Cloudera can inject packages from its engine ahead of the private venv.
+        for key in ("PYTHONHOME", "PYTHONUSERBASE"):
+            env.pop(key, None)
+        env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join((str(self.runtime_dir), str(self.root)))
         return env
 
     def sync_cloudera_credentials(self) -> bool:
@@ -1077,8 +1084,36 @@ class GatewayManager:
             return False
 
     def is_running(self) -> bool:
-        """Return true only when the supervisor lives and the socket is ready."""
-        return self.process_alive() and self._port_ready()
+        """Return true once the managed process serves LiteLLM's readiness route."""
+        return self.process_alive() and self._proxy_readiness() is not None
+
+    def _proxy_readiness(self) -> dict[str, Any] | None:
+        request = urllib.request.Request(f"http://{self.host}:{self.port}/health/readiness")
+        if key := self.gateway_api_key():
+            request.add_header("Authorization", f"Bearer {key}")
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=1) as response:
+                body = json.load(response)
+            if isinstance(body, dict) and body.get("status") in {"healthy", "ready", "ok"}:
+                return body
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _litellm_versions(self, readiness: dict[str, Any] | None) -> dict[str, str | None]:
+        try:
+            installed = version("litellm")
+        except PackageNotFoundError:
+            installed = None
+        try:
+            requirements = (self.root / "requirements.txt").read_text(encoding="utf-8")
+        except OSError:
+            requirements = ""
+        pin = re.search(r"^litellm(?:\[[^\]]+\])?==([^\s#]+)", requirements, re.MULTILINE)
+        running = None if readiness is None else readiness.get("litellm_version") or self._launched_version
+        return {"running": running,
+                "installed": installed, "target": pin.group(1) if pin else None}
 
     def process_alive(self) -> bool:
         """Check the saved PID and remove stale references."""
@@ -1134,12 +1169,13 @@ class GatewayManager:
         """Build the snapshot refreshed by the UI every three seconds."""
         process_alive = self.process_alive()
         pid = self._pid() if process_alive else None
-        port_ready = self._port_ready()
-        running = process_alive and port_ready
+        readiness = self._proxy_readiness() if process_alive else None
         return {
-            "running": running,
+            "running": readiness is not None,
+            "starting": self._starting,
+            "litellm": self._litellm_versions(readiness),
             "process_alive": process_alive,
-            "port_conflict": port_ready and not process_alive,
+            "port_conflict": not process_alive and self._port_ready(),
             "pid": pid,
             "host": self.host,
             "port": self.port,
@@ -1173,11 +1209,20 @@ class GatewayManager:
         ]
 
     def start(self) -> dict[str, Any]:
-        """Start the ``.venv`` CLI and actively wait for it to open the port."""
+        """Serialize lifecycle changes and wait for application-level readiness."""
+        with self._config_lock:
+            self._starting = True
+            try:
+                self._start_proxy()
+            finally:
+                self._starting = False
+            return self.status()
+
+    def _start_proxy(self) -> None:
         if self.process_alive():
             if self.is_running():
-                return self.status()
-            self.stop()
+                return
+            self._stop_proxy()
         if self._port_ready():
             raise RuntimeError(
                 f"El puerto {self.port} está ocupado por un proceso que esta app no controla. "
@@ -1197,16 +1242,18 @@ class GatewayManager:
             raise RuntimeError("No se encuentra el ejecutable de LiteLLM en el entorno activo")
         environment_python = self.root / ".venv" / "bin" / "python"
         try:
-            version = subprocess.run(
-                [str(environment_python), "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+            python_version, self._launched_version = subprocess.run(
+                [str(environment_python), "-I", "-c",
+                 "import sys; from importlib.metadata import version; "
+                 "print(f'{sys.version_info.major}.{sys.version_info.minor}', version('litellm'))"],
                 check=True, capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-            major, minor = (int(part) for part in version.split(".", 1))
+            ).stdout.split()
+            major, minor = (int(part) for part in python_version.split(".", 1))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise RuntimeError("No se pudo validar la versión de Python del entorno .venv") from exc
+            raise RuntimeError("No se pudieron validar las versiones de Python y LiteLLM en .venv") from exc
         if (major, minor) < (3, 11):
             raise RuntimeError(
-                f"El entorno .venv usa Python {version}. IA Gateway requiere Python 3.11 o superior; "
+                f"El entorno .venv usa Python {python_version}. IA Gateway requiere Python 3.11 o superior; "
                 "recréalo para evitar errores de carga en LiteLLM."
             )
         process = subprocess.Popen(
@@ -1219,36 +1266,35 @@ class GatewayManager:
             text=True,
             start_new_session=True,
         )
-        threading.Thread(target=self._capture_process_output, args=(process,), daemon=True).start()
+        capture = threading.Thread(target=self._capture_process_output, args=(process,), daemon=True)
+        capture.start()
         self.pid_file.write_text(str(process.pid), encoding="utf-8")
         # `monotonic()` is unaffected if the system clock synchronizes during
         # startup, so it is safer than comparing wall-clock timestamps.
-        deadline = time.monotonic() + 30
-        credential_error: RuntimeError | None = None
+        deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 break
-            if self._port_ready(timeout=0.4):
-                try:
-                    self.sync_cloudera_credentials()
-                    return self.status()
-                except RuntimeError as exc:
-                    # Uvicorn may open the socket before LiteLLM finishes
-                    # registering its routes and callbacks.
-                    credential_error = exc
+            if self._proxy_readiness() is not None:
+                return
             time.sleep(0.25)
-        self.stop()
+        reason = "agotó 120 s esperando a /health/readiness" if process.poll() is None else f"salió con código {process.returncode}"
+        self._stop_proxy()
+        capture.join(timeout=1)
         tail = self.process_log(35)
-        if credential_error is not None:
-            tail = f"{tail}\nSincronización de credenciales: {credential_error}"
-        raise RuntimeError(f"LiteLLM no pudo abrir el puerto {self.port}. Últimas líneas:\n{tail}")
+        raise RuntimeError(f"LiteLLM {reason} en el puerto {self.port}. Últimas líneas:\n{tail}")
 
     def stop(self) -> dict[str, Any]:
         """Attempt graceful termination and escalate to SIGKILL only as a last resort."""
+        with self._config_lock:
+            self._stop_proxy()
+            return self.status()
+
+    def _stop_proxy(self) -> None:
         pid = self._pid()
         if not pid or not self._alive(pid):
             self.pid_file.unlink(missing_ok=True)
-            return self.status()
+            return
         try:
             os.killpg(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -1269,7 +1315,6 @@ class GatewayManager:
                 except (ProcessLookupError, PermissionError):
                     pass
         self.pid_file.unlink(missing_ok=True)
-        return self.status()
 
     def set_model(self, name: str, enabled: bool) -> dict[str, Any]:
         """Persist the override and restart to apply the new topology."""

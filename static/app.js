@@ -12,6 +12,8 @@ let selectedLogModel = "__litellm__";
 let selectedLogDay = new Date().toLocaleDateString("en-CA", {timeZone: "Europe/Madrid"});
 let selectedTestModel = null;
 let gatewayProcessAlive = false;
+let gatewayRunning = false;
+let gatewayLifecycleBusy = false;
 let gatewayApiKeyEnabled = false;
 let gatewayApiKey = "";
 let gatewaySecurityBusy = false;
@@ -35,6 +37,9 @@ let currentBenchmark = null;
 let logLoadPromise = null;
 let logLoadSequence = 0;
 let renderedLogKey = "";
+let costSnapshot = null;
+let priceModel = null;
+let modelLayout = localStorage.getItem("ia-gateway-model-layout") === "table" ? "table" : "cards";
 
 const savedTheme = localStorage.getItem("ia-gateway-theme");
 const initialTheme = ["light", "dark"].includes(savedTheme) ? savedTheme : "dark";
@@ -700,11 +705,15 @@ async function loadStatus() {
   /** Refresh process health; scheduled every three seconds after initialization. */
   const status = await api("/api/status");
   gatewayProcessAlive = status.process_alive;
+  gatewayRunning = status.running;
   $("#gateway-address").textContent = `${status.host}:${status.public_port || status.port}`;
+  const versions = status.litellm || {};
+  $("#litellm-version").textContent = `LiteLLM ${versions.running || versions.installed || "—"}`;
+  $("#litellm-update").hidden = !versions.target || versions.target === (versions.running || versions.installed);
 
   $("#status").classList.toggle("online", status.running);
   $("#status").classList.toggle("unhealthy", (status.process_alive && !status.running) || status.port_conflict);
-  $("#status span").textContent = status.running
+  $("#status span").textContent = status.starting ? "Arrancando LiteLLM…" : status.running
     ? `Activo · ${status.host}:${status.port} · PID ${status.pid}`
     : status.process_alive
       ? `Sin servicio · puerto ${status.port} · PID ${status.pid}`
@@ -736,8 +745,8 @@ async function loadStatus() {
   authState.classList.toggle("enabled", gatewayApiKeyEnabled && !gatewaySecurityBusy);
 
   const button = $("#gateway-button");
-  button.disabled = false;
-  button.textContent = status.process_alive ? "Detener" : "Arrancar";
+  button.disabled = gatewayLifecycleBusy || status.starting;
+  button.textContent = status.starting ? "Arrancando LiteLLM…" : status.process_alive ? "Detener" : "Arrancar";
   button.classList.toggle("stop", status.process_alive);
   $("#apply-config-button").hidden = !status.restart_pending;
 }
@@ -856,18 +865,51 @@ function modelCard(model, index) {
     </article>`;
 }
 
-async function loadModels() {
-  /** Reload inventory, tabs, and forms after any YAML change. */
-  models = await api("/api/models");
-  $("#model-count").textContent = `${models.filter((model) => model.enabled).length} activos / ${models.length}`;
-  $("#models").innerHTML = models.map(modelCard).join("");
+function inventoryState(level, label) {
+  return `<span class="inventory-state"><i class="metric-dot ${level}" aria-hidden="true"></i>${label}</span>`;
+}
+
+function modelTable() {
+  return `<table class="inventory-table"><thead><tr><th>Estado</th><th>Modelo</th><th>Proveedor</th><th>Info</th><th>Tipo</th><th>Endpoint</th><th>Recursos</th><th>Asesor</th><th>Acción</th></tr></thead><tbody>${models.map((model, index) => `
+    <tr>
+      <td data-inventory-state="${escapeHtml(model.name)}">${model.enabled ? inventoryState("warning", "Activo · pendiente") : inventoryState("unknown", "Inactivo")}</td>
+      <th scope="row">${escapeHtml(model.name)}</th>
+      <td><code>${escapeHtml(model.provider_model)}</code></td>
+      <td><button class="model-help-trigger" type="button" data-inventory-help="${index}" aria-haspopup="dialog" aria-label="Ejemplos de uso">?</button></td>
+      <td>${model.mode === "embedding" ? "VECTOR" : "CHAT"}</td>
+      <td><span class="inventory-endpoint" title="${escapeHtml(model.api_base || "")}">${escapeHtml(model.api_base || "API por defecto")}</span></td>
+      <td><div class="model-resources" data-resource-name="${escapeHtml(model.name)}">Calculando recursos…</div></td>
+      <td><button type="button" class="secondary" data-advisor-target="${escapeHtml(model.name)}">Hablar con el asesor</button></td>
+      <td><button type="button" class="${model.enabled ? "danger" : "enable"}" data-model="${escapeHtml(model.name)}" data-enabled="${!model.enabled}">${model.enabled ? "Desactivar" : "Activar"}</button></td>
+    </tr>`).join("")}</tbody></table>`;
+}
+
+function renderModelInventory() {
+  const inventory = $("#models");
+  inventory.className = modelLayout === "table" ? "inventory-scroll" : "model-grid";
+  inventory.innerHTML = models.length
+    ? (modelLayout === "table" ? modelTable() : models.map(modelCard).join(""))
+    : '<p class="empty">No hay modelos configurados.</p>';
+  inventory.querySelectorAll("[data-inventory-help]").forEach((button) => {
+    button.onclick = () => {
+      const index = Number(button.dataset.inventoryHelp);
+      const model = models[index];
+      const example = document.createElement("template");
+      example.innerHTML = modelUsageExamples(model, index);
+      const content = example.content.querySelector("aside");
+      content.querySelector("strong").remove();
+      $("#inventory-help-title").textContent = model.name;
+      $("#inventory-help-content").replaceChildren(...content.childNodes);
+      $("#inventory-help").showModal();
+    };
+  });
   $("#models").querySelectorAll("button[data-model]").forEach((button) => {
     button.onclick = () => toggleModel(button);
   });
   $("#models").querySelectorAll("button[data-advisor-target]").forEach((button) => {
     button.onclick = () => openAdvisor(button.dataset.advisorTarget, button);
   });
-  $("#models").querySelectorAll(".model-help-trigger").forEach((button) => {
+  $("#models").querySelectorAll(".model-help .model-help-trigger").forEach((button) => {
     button.onclick = (event) => {
       event.stopPropagation();
       const help = button.closest(".model-help");
@@ -894,13 +936,34 @@ async function loadModels() {
       item.querySelector(".model-help-trigger")?.setAttribute("aria-expanded", "false");
     });
   };
+}
 
+async function loadModels() {
+  models = await api("/api/models");
+  $("#model-count").textContent = `${models.filter((model) => model.enabled).length} activos / ${models.length}`;
+  renderModelInventory();
   renderTestTabs();
   renderLogTabs();
   renderBenchmarkModelPicker();
   renderConfiguredModels();
   await Promise.all([loadLogs(), loadModelResources()]);
 }
+
+$("#models-layout").value = modelLayout;
+$("#models-layout").onchange = (event) => {
+  modelLayout = event.target.value;
+  localStorage.setItem("ia-gateway-model-layout", modelLayout);
+  renderModelInventory();
+  loadModelResources().catch(showError);
+};
+
+document.querySelectorAll(".sampling-help").forEach((button) => {
+  button.onclick = () => {
+    $("#sampling-title").textContent = button.parentElement.querySelector("label").textContent;
+    $("#sampling-description").textContent = document.getElementById(button.getAttribute("aria-describedby")).textContent;
+    $("#sampling-dialog").showModal();
+  };
+});
 
 /** Remote metrics are labelled explicitly and never simulated with local data. */
 function metricStatus(kind, value) {
@@ -942,6 +1005,16 @@ async function loadModelResources() {
     api("/api/model-health"),
   ]);
   const checks = health.models || {};
+  document.querySelectorAll("[data-inventory-state]").forEach((cell) => {
+    const name = cell.dataset.inventoryState;
+    const model = models.find((item) => item.name === name);
+    if (!model?.enabled) return;
+    const status = checks[name]?.status;
+    cell.innerHTML = !gatewayRunning ? inventoryState("warning", "Activo · gateway sin servicio")
+      : status === "healthy" ? inventoryState("healthy", "Activo · operativo")
+      : status === "error" ? inventoryState("danger", "Activo · error")
+      : inventoryState("warning", "Activo · pendiente");
+  });
   for (const item of resources) {
     const target = [...document.querySelectorAll(".model-resources")]
       .find((node) => node.dataset.resourceName === item.name);
@@ -1806,13 +1879,17 @@ async function runTest() {
 
 $("#gateway-button").onclick = async () => {
   const button = $("#gateway-button");
+  if (gatewayLifecycleBusy) return;
+  gatewayLifecycleBusy = true;
   button.disabled = true;
+  if (!gatewayProcessAlive) button.textContent = "Arrancando LiteLLM…";
   try {
     await api(`/api/gateway/${gatewayProcessAlive ? "stop" : "start"}`, { method: "POST" });
-    await loadStatus();
   } catch (exception) {
     showError(exception);
-    button.disabled = false;
+  } finally {
+    gatewayLifecycleBusy = false;
+    await loadStatus().catch((exception) => { button.disabled = false; showError(exception); });
   }
 };
 
@@ -2059,6 +2136,105 @@ document.querySelectorAll(".primary-tab").forEach((button) => button.onclick = (
   if (button.dataset.view === "logs") loadLogDays().then(loadLogs).catch(showError);
   if (button.dataset.view === "config") refreshClouderaConnections().catch(() => {});
   if (button.dataset.view === "benchmark") loadBenchmark().catch(showError);
+  if (button.dataset.view === "monetization") loadMonetization().catch(showError);
+});
+
+const costPeriods = {hour: "Última hora", today: "Hoy", total: "Total histórico"};
+
+function costLabel(value) {
+  if (value === null) return "Sin precio";
+  const amount = Number(value);
+  const locale = window.IAGatewayI18n?.localeTag() || "es-ES";
+  return new Intl.NumberFormat(locale, {
+    style: "currency", currency: "EUR", maximumFractionDigits: 14,
+  }).format(amount);
+}
+
+function renderCostBars() {
+  if (!costSnapshot) return;
+  const period = $("#cost-period").value;
+  const rows = costSnapshot.models.filter((model) => model.periods[period].cost !== null)
+    .map((model) => ({name: model.name, value: Number(model.periods[period].cost)}))
+    .sort((left, right) => right.value - left.value);
+  const max = rows[0]?.value || 1;
+  $("#cost-bars").innerHTML = rows.length ? rows.map(({name, value}) => `
+    <div class="cost-bar-row"><span>${escapeHtml(name)}</span>
+      <meter min="0" max="${max}" value="${value}" aria-label="${escapeHtml(name)}"></meter>
+      <strong>${escapeHtml(costLabel(value))}</strong></div>`).join("")
+    : '<p class="empty">Todavía no hay modelos con precio.</p>';
+}
+
+function renderMonetization(snapshot) {
+  costSnapshot = snapshot;
+  $("#cost-totals").innerHTML = Object.entries(costPeriods).map(([period, label]) => `
+    <div class="cost-kpi"><span>${label}</span><strong>${escapeHtml(costLabel(snapshot.totals[period]))}</strong></div>`).join("");
+  renderCostBars();
+  const tokenCount = new Intl.NumberFormat(window.IAGatewayI18n?.localeTag() || "es-ES");
+  const rows = snapshot.models.map((model, index) => {
+    const total = model.periods.total;
+    return `<tr><th scope="row">${escapeHtml(model.name)}<small>${escapeHtml(model.provider || "")}</small></th>
+      ${Object.keys(costPeriods).map((period) => `<td class="cost-number">${escapeHtml(costLabel(model.periods[period].cost))}</td>`).join("")}
+      <td class="cost-number">${tokenCount.format(total.input_tokens)} / ${tokenCount.format(total.output_tokens)}</td>
+      <td class="cost-number">${tokenCount.format(model.calls_without_tokens)}</td>
+      <td class="cost-number">${model.input_price === null ? "Sin precio" : `${escapeHtml(costLabel(model.input_price))} / ${escapeHtml(costLabel(model.output_price))}`}</td>
+      <td class="cost-number">${model.budget === null ? "Sin límite" : escapeHtml(costLabel(model.budget))}
+        ${model.budget_exhausted ? '<small class="cost-exhausted">Sin crédito</small>' : ""}</td>
+      <td>${model.provider !== null ? `<button class="secondary" type="button" data-edit-price="${index}">Editar tarifa</button>` : ""}</td></tr>`;
+  }).join("");
+  $("#cost-table").innerHTML = rows ? `<div class="inventory-scroll"><table class="inventory-table"><thead><tr>
+    <th>Modelo</th><th>Última hora</th><th>Hoy</th><th>Total histórico</th><th>Tokens entrada / salida</th>
+    <th>Llamadas sin recuento</th><th>EUR/token · entrada / salida</th><th>Presupuesto</th><th>Acción</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : '<p class="empty">No hay modelos configurados.</p>';
+  $("#cost-table").querySelectorAll("[data-edit-price]").forEach((button) => {
+    button.onclick = () => {
+      const model = snapshot.models[Number(button.dataset.editPrice)];
+      priceModel = model.name;
+      $("#price-model").textContent = model.name;
+      $("#price-input").value = model.input_price ?? "";
+      $("#price-output").value = model.output_price ?? "";
+      $("#price-budget").value = model.budget ?? "";
+      setInlineStatus("#price-status", "");
+      $("#price-dialog").showModal();
+    };
+  });
+}
+
+async function loadMonetization() {
+  const refresh = $("#refresh-monetization");
+  refresh.disabled = true;
+  try {
+    renderMonetization(await api("/api/monetization"));
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
+$("#refresh-monetization").onclick = () => loadMonetization().catch(showError);
+$("#cost-period").onchange = renderCostBars;
+$("#price-cancel").onclick = () => $("#price-dialog").close();
+$("#price-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const submit = event.submitter || $("#price-form button[type=submit]");
+  submit.disabled = true;
+  try {
+    const rates = {input_price: $("#price-input").value || null, output_price: $("#price-output").value || null,
+      budget: $("#price-budget").value || null};
+    if ((rates.input_price === null) !== (rates.output_price === null)) {
+      setInlineStatus("#price-status", "Indica ambos precios o deja ambos vacíos", "error");
+      return;
+    }
+    const response = await api(`/api/monetization?name=${encodeURIComponent(priceModel)}`, {method: "PUT", body: JSON.stringify(rates)});
+    $("#price-dialog").close();
+    renderMonetization(response);
+    setInlineStatus("#cost-status", "Precios guardados", "success");
+  } catch (exception) {
+    setInlineStatus("#price-status", exception.message, "error");
+  } finally {
+    submit.disabled = false;
+  }
+};
+document.addEventListener("ia-gateway:language", () => {
+  if (costSnapshot) renderMonetization(costSnapshot);
 });
 
 // Sequential initialization loads state only; it never invokes configured models.

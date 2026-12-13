@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IA Gateway: control y coste de cada llamada</title>
+<style>
+body { margin: 0; background: #e9eef3; color: #17263b; font: 18px/1.65 system-ui, sans-serif; }
+article { box-sizing: border-box; max-width: 1030px; margin: auto; padding: 2rem clamp(1.15rem, 5vw, 4rem) 4rem; background: white; }
+h1,h2 { text-wrap: balance; color: #10233a; line-height: 1.15; }
+h1 { font-size: clamp(2.15rem, 5vw, 3.75rem); margin: .85em 0 .45em; }
+h2 { font-size: clamp(1.5rem, 3vw, 2.15rem); margin: 1.6em 0 .55em; }
+p { margin: .85em 0; }
+.lead { font-size: 1.22em; color: #334963; }
+figure { margin: 1.6rem 0 2rem; }
+figure img { width: 100%; display: block; border-radius: 12px; box-shadow: 0 4px 24px #13223822; }
+figure.narrow { max-width: 610px; margin-inline: auto; }
+figcaption { margin-top: .55rem; color: #425975; font-size: .88em; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: .92em; }
+th,td { text-align: left; vertical-align: top; border-bottom: 1px solid #d5dfe9; padding: .6rem .5rem; }
+th { background: #eef4fa; }
+code { color: #773410; background: #fff3e9; padding: .1em .2em; overflow-wrap: anywhere; }
+a { color: #07578c; }
+</style>
+</head>
+<body>
+<article>
+<figure><img src="01-portada.png" alt="Ilustración editorial de tres flujos de tokens que atraviesan IA Gateway."></figure>
+
+<h1>IA Gateway: cómo poner guardrails, presupuesto y trazabilidad delante de tus modelos</h1>
+<p class="lead">Dos aplicaciones llaman al mismo modelo. Una necesita respuestas consistentes y con fuentes. La otra necesita flexibilidad para usar herramientas. ¿Por qué deberían compartir parámetros, registros y presupuesto?</p>
+<p>Construí <strong>IA Gateway</strong> para poder operar ese tipo de entorno desde un solo lugar. La idea es dar a aplicaciones, agentes y pipelines RAG una API compatible con OpenAI y gestionar detrás de ella modelos que pueden vivir en <strong>Cloudera AI, Ollama, vLLM</strong> o un proveedor remoto.</p>
+<p>LiteLLM hace de proxy. El panel del gateway reúne configuración, inventario, guardrails, costes, logs y pruebas de capacidad. Para un equipo de plataforma, esto permite responder preguntas muy concretas: ¿qué modelo sirvió esta petición?, ¿con qué parámetros salió?, ¿cuánto está consumiendo este caso de uso?, ¿qué ocurre si se agota su crédito?</p>
+
+<figure><img src="02-arquitectura.png" alt="Arquitectura de IA Gateway, desde las aplicaciones hasta LiteLLM, el panel, SQLite y los proveedores."><figcaption>Una entrada para los clientes. El panel administra rutas y políticas alrededor del proxy.</figcaption></figure>
+
+<h2>Un catálogo operativo, en fichas o en tabla</h2>
+<p>En la vista de fichas se puede explorar cada modelo. En tabla puedes recorrer un inventario más grande, ver de un vistazo el estado, el proveedor y el endpoint, y abrir los ejemplos de cURL o Python desde el <strong>?</strong>. Separar <em>activo</em> de <em>operativo</em> es importante: un alias puede estar habilitado y aun así tener una sonda pendiente o un fallo de conexión.</p>
+<figure><img src="03-modelos-fichas.png" alt="Vista de fichas del inventario de modelos del gateway."><figcaption>Vista de fichas con modelos de demostración.</figcaption></figure>
+<figure><img src="04-modelos-tabla.png" alt="Tabla con el estado operativo y el proveedor de cada modelo del inventario."><figcaption>Vista de tabla con el estado al principio y los controles al final de cada fila.</figcaption></figure>
+
+<h2>El mismo modelo físico, dos presupuestos</h2>
+<p>Una “instancia” en este contexto es un <strong>alias del gateway</strong>. Por ejemplo, puedo apuntar <code>rag-studio-chat</code> y <code>agent-studio-chat</code> al mismo Nemotron servido por Cloudera. Cada aplicación llama a su alias y obtiene sus propios valores por defecto, estadísticas y límite de gasto. Eso permite distinguir el consumo de los dos casos de uso sin desplegar otra copia del modelo.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Aplicación</th><th>Alias</th><th>Configuración de ejemplo</th></tr></thead>
+<tbody>
+<tr><td>RAG Studio</td><td><code>rag-studio-chat</code></td><td>Temperatura baja, salida acotada y 75 € de presupuesto.</td></tr>
+<tr><td>Agent Studio</td><td><code>agent-studio-chat</code></td><td>Otro perfil de generación y 20 € de presupuesto.</td></tr>
+<tr><td>Indexado de documentos</td><td><code>documentos-embeddings</code></td><td>Endpoint de vectores, tarifa de entrada y presupuesto separado.</td></tr>
+</tbody></table>
+</div>
+<p>En <strong>Monetización</strong>, cada alias tiene dos tarifas: tokens de entrada y de salida. El panel muestra el coste de la última hora, del día y de todo el histórico conservado. Al alcanzar el presupuesto acumulado, las nuevas llamadas al alias reciben <code>HTTP 402</code> con <code>insufficient_credit</code>.</p>
+<p>El cálculo usa el recuento registrado al terminar la petición. Las llamadas que ya están en curso pueden rebasar el saldo. Si cambias la tarifa, el panel revalora el histórico con los nuevos precios. Este mecanismo separa el <strong>consumo por alias</strong>. Para garantizar que cada aplicación solo pueda llamar al suyo, hace falta una política adicional de identidad y autorización por cliente.</p>
+<figure><img src="05-monetizacion.png" alt="Vista de Monetización con costes en tres periodos, barras por modelo y un alias sin crédito."><figcaption>Datos ilustrativos de costes y presupuestos. Cada aplicación consume el presupuesto del alias al que llama.</figcaption></figure>
+<figure class="narrow"><img src="06-precios-y-presupuesto.png" alt="Formulario de precios de entrada, salida y presupuesto acumulado."><figcaption>Tarifas de entrada y salida y presupuesto acumulado en EUR, editables sin reiniciar LiteLLM.</figcaption></figure>
+
+<h2>Guardrails antes de la inferencia</h2>
+<p>El gateway puede enviar la entrada a un modelo guardrail antes de llamar al modelo principal. En modo permisivo registra el aviso y permite continuar. En modo restringido bloquea si detecta riesgo o si el evaluador no está disponible. Las exclusiones permiten aplicar la política donde tiene sentido. Los embeddings se excluyen automáticamente.</p>
+<p>Para un despliegue nuevo, el modo permisivo sirve para observar falsos positivos antes de endurecer la política. Un caso práctico: aplicar el guardrail a un asistente expuesto a usuarios y excluir un alias de embeddings que solo convierte documentos en vectores.</p>
+<figure><img src="07-guardrail.png" alt="Configuración del guardrail con el modo permisivo y una exclusión de embeddings."><figcaption>Selección del modelo guardrail, política y exclusiones.</figcaption></figure>
+
+<h2>Configuración por modelo, cerca del motor de inferencia</h2>
+<p>Temperatura, Top P, Top K, Min P, penalizaciones, semilla y secuencias de parada se configuran por alias. Los parámetros extra permiten expresar opciones específicas del backend. La política de precedencia decide si la aplicación puede sustituir los valores o si se imponen los definidos en el gateway.</p>
+<p>Así puedo comparar una temperatura baja para extracción estructurada con otra más alta para generar ideas. También puedo cambiar el perfil de un alias sin alterar el que usa otra aplicación. La compatibilidad depende del motor y del contrato del endpoint. Para cambiar límites físicos, como el contexto real de vLLM o la capacidad de GPU, hay que actuar en el despliegue.</p>
+<p>El formulario incluye ejemplos junto a cada parámetro, una prueba del contrato antes de incorporar cambios y un asesor opcional que puede proponer un perfil según el caso de uso.</p>
+<figure><img src="08-generacion-y-muestreo.png" alt="Editor de generación y muestreo con ayuda junto a cada parámetro."><figcaption>Los parámetros del alias se pueden revisar desde un único formulario.</figcaption></figure>
+<figure class="narrow"><img src="09-ayuda-temperatura.png" alt="Ayuda de Temperature con ejemplos de extracción y lluvia de ideas."><figcaption>Ejemplo de ayuda contextual para entender cómo cambia el muestreo.</figcaption></figure>
+
+<h2>Cloudera: de descubrir un endpoint a validarlo</h2>
+<p>El panel admite conexiones con <strong>Cloudera AI Inference</strong>, <strong>Workbench Model Service</strong> y <strong>Workbench Apps</strong> con API compatible con OpenAI. Donde el servicio expone un catálogo, el gateway consulta los modelos, muestra el estado, identifica el contrato cuando hay información suficiente y ayuda a preparar un borrador de configuración. También puede probar el acceso antes de publicar el alias. En una Workbench App se parte de la URL y del identificador que expone la aplicación.</p>
+<p>En los entornos que admiten la emisión no interactiva de <code>CDP_TOKEN</code>, la renovación puede configurarse sin reiniciar LiteLLM. Las credenciales opacas tienen su propio ciclo de rotación. Esta diferencia importa cuando el objetivo es mantener operativos los modelos que ya consumen aplicaciones en producción.</p>
+<figure><img src="10-catalogo-cloudera.png" alt="Catálogo de demostración de Cloudera AI Inference con modelos detectados y acciones de prueba."><figcaption>Descubrimiento y validación de endpoints, con datos ficticios de un entorno on-premise.</figcaption></figure>
+
+<h2>Logs para diagnosticar. Pruebas para decidir.</h2>
+<p>Los logs estructurados muestran parámetros efectivos, entrada y salida, alertas del guardrail, tokens, latencia y tiempo hasta el primer token (TTFT), según el tipo de llamada. El log de proceso de LiteLLM queda separado de los logs de modelos: un fallo al arrancar y un HTTP 400 del proveedor requieren diagnósticos diferentes.</p>
+<p>En la batería de pruebas, la concurrencia sube por escalones. Los resultados permiten comparar tokens por segundo, latencia y errores a medida que crece la carga. Para chat se puede evaluar el texto final esperado. Para embeddings se comprueba que la respuesta devuelva un vector válido. Esto ayuda a estimar cuánta carga soporta el gateway y dónde empieza a degradarse cada modelo.</p>
+<figure><img src="11-logs.png" alt="Panel de logs con KPIs de éxito, latencia, TTFT y tokens, y peticiones individuales."><figcaption>Ejemplo de trazabilidad. Los valores, prompts y respuestas son de demostración.</figcaption></figure>
+<figure><img src="12-bateria-de-pruebas.png" alt="Formulario de prueba de carga con selección de modelos, concurrencia y criterio de parada."><figcaption>La prueba puede terminar por número de peticiones o por duración.</figcaption></figure>
+
+<h2>¿Qué probaría primero?</h2>
+<p>Crearía dos alias sobre el mismo modelo, conectaría una aplicación a cada uno y asignaría un presupuesto pequeño de prueba. Después haría tres comprobaciones: que cada alias aplique sus parámetros, que sus tokens aparezcan por separado y que el límite devuelva un 402. Con eso, las conversaciones sobre coste, capacidad y seguridad empiezan a apoyarse en datos de las propias aplicaciones.</p>
+<p>El código está en <a href="https://github.com/smerchanmole/AI-gateway">GitHub · IA Gateway</a>. ¿Qué control os cuesta más llevar a producción hoy: el presupuesto por aplicación, la política de guardrails o la trazabilidad de las llamadas?</p>
+</article>
+</body>
+</html>

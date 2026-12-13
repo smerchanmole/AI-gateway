@@ -180,7 +180,8 @@ def bootstrap_private_environment() -> None:
     else:
         bootstrap_log(f"Reutilizando entorno privado existente: {VENV_DIR}")
 
-    install_runtime_requirements(VENV_PYTHON)
+    # The relaunched interpreter installs and checks dependencies once, before
+    # importing the dashboard. The Cloudera parent forwards its bootstrap logs.
     application_file = BOOTSTRAP_ROOT / "app.py"
     if not application_file.is_file():
         raise RuntimeError(
@@ -244,6 +245,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from decimal import Decimal
 from pydantic import BaseModel, Field
 
 from gateway.core import GatewayManager, environment_port
@@ -251,6 +253,7 @@ from gateway.cloudera import ClouderaCatalog
 from gateway.edge import EdgeProxy, public_gateway_port
 from gateway.excel_export import build_logs_xlsx
 from gateway.log_store import available_days, log_kpis, log_kpis_for_day, parse_day, read_day_logs
+from gateway import monetization
 from gateway.auth import AuthStore, AuthenticationError, LoginRateLimited
 from gateway.benchmark import BenchmarkRunner
 from gateway.health_monitor import ModelHealthMonitor
@@ -1088,6 +1091,30 @@ def models():
 def model_resources():
     """Separate local metrics from unobservable remote providers."""
     return manager.model_resources()
+
+
+class TokenPrices(BaseModel):
+    input_price: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=14)
+    output_price: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=14)
+    budget: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=8)
+
+
+@app.get("/api/monetization")
+def monetization_overview():
+    return monetization.overview(manager.runtime_dir, manager.models())
+
+
+@app.put("/api/monetization")
+def update_token_prices(name: str, prices: TokenPrices):
+    if (prices.input_price is None) != (prices.output_price is None):
+        raise HTTPException(422, "Indica ambos precios o deja ambos vacíos")
+    if prices.budget is not None and prices.input_price is None:
+        raise HTTPException(422, "El presupuesto requiere precios de entrada y salida")
+    inventory = manager.models()
+    if name not in {model["name"] for model in inventory}:
+        raise HTTPException(404, "Modelo no encontrado")
+    monetization.save_rate(manager.runtime_dir, name, prices.input_price, prices.output_price, prices.budget)
+    return monetization.overview(manager.runtime_dir, inventory)
 
 
 @app.get("/api/model-health")

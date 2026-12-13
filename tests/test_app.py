@@ -58,6 +58,21 @@ def test_quick_test_requires_running_gateway(monkeypatch, client):
     assert "Arranca LiteLLM" in response.json()["detail"]
 
 
+def test_monetization_api_saves_budget_without_restarting(tmp_path, monkeypatch, client):
+    monkeypatch.setattr(dashboard.manager, "runtime_dir", tmp_path)
+    monkeypatch.setattr(dashboard.manager, "models", lambda: [{"name": "a/b", "provider_model": "openai/model"}])
+    assert client.put("/api/monetization", params={"name": "a/b"}, json={"budget": "10"}).status_code == 422
+    response = client.put("/api/monetization", params={"name": "a/b"}, json={
+        "input_price": "0.000002", "output_price": "0.000008", "budget": "10",
+    })
+    assert response.status_code == 200
+    data = client.get("/api/monetization").json()["models"][0]
+    assert data["input_price"] == "0.000002"
+    assert data["budget"] == "10"
+    assert not data["budget_exhausted"]
+    assert client.put("/api/monetization", params={"name": "a/b"}, json={}).json()["models"][0]["budget"] is None
+
+
 def test_quick_test_rejects_empty_prompt(client):
     response = client.post("/api/models/topito/test", json={"prompt": "   "})
     assert response.status_code == 422

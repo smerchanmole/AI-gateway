@@ -124,6 +124,20 @@ The live view reports in-flight requests, throughput, error rate, correctness, T
 
 Structured logs are stored per day and model. They include timestamps, public alias, origin/provider IP, status, TTFT, total duration, token usage, guardrail result, and sanitized effective parameters after precedence rules. API keys, authorization headers, and routing secrets are redacted. Detail rows and complete-day KPIs use independent requests: the 250 newest rows can render immediately while SQLite calculates the exact hourly histogram and totals. KPI results are cached for 30 seconds during automatic refreshes; a manual refresh bypasses the cache. Existing rows stay visible while either request is in flight, avoiding table flicker under heavy load. Large embedding vectors are compacted before storage because their individual coordinates provide no operational value. Excel export remains available on demand. A separate LiteLLM tab exposes stdout/stderr for startup and provider diagnostics.
 
+### Model inventory, monetization, and credit limits
+
+Use the **View** selector above the model inventory to switch between cards and a compact table. The dashboard remembers the choice in the browser. The table shows both administrative activation and the operational state reported by the model checks. The **?** button opens the same client examples available in cards.
+
+Open **Monetization** to compare spend for the last 60 minutes, today (Europe/Madrid), and all retained history. Each model can have separate EUR-per-token prices for input and output and an optional cumulative budget. For example, €2 per million input tokens is entered as `0.000002`. Blank prices leave the model unpriced, while zero is a valid free tariff. The dashboard values recorded usage at the current tariff, so changing a price recalculates both historical totals and credit remaining. Logs with no recorded token counts cannot be priced. These figures are estimates based on the gateway logs rather than invoices from model providers.
+
+The gateway rejects new requests to an alias at or above its budget with HTTP `402` and an `insufficient_credit` message. Clearing the budget restores uncapped traffic, and a budget of zero blocks all calls to the alias. Charges become visible when the successful request is logged, so requests already in progress can exceed the remaining amount. Budget policy is stored in SQLite and changes apply without restarting LiteLLM.
+
+### LiteLLM version and startup
+
+The header displays the version returned by the running LiteLLM proxy, or the installed version while the proxy is stopped. The application bootstrap installs the pinned versions in `requirements.txt` and runs `pip check`. To upgrade, update the pins and validate in a separate virtual environment before restarting the app. Existing model configuration and the SQLite databases are retained.
+
+The gateway waits up to 120 seconds for LiteLLM's HTTP readiness check. The startup error includes the process exit code or readiness timeout and the latest process log lines. The bundled model metadata is used by default to avoid relying on external access during startup in Cloudera.
+
 ### Interface languages
 
 The dashboard is available in Spanish, English, French, and Italian. The choice is stored locally in the browser and applies to static labels, accessibility attributes, modal content, and dynamic status messages. Backend/provider payloads are preserved verbatim inside diagnostic details so that vendor support can recognize the original error.

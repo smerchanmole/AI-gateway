@@ -12,7 +12,7 @@ import asyncio
 import json
 import socket
 import ssl
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,8 +21,10 @@ from zoneinfo import ZoneInfo
 
 from litellm.integrations.custom_logger import CustomLogger
 import litellm
+from fastapi import HTTPException
 
 from gateway.log_store import daily_log_path, insert_log
+from gateway.monetization import budget_exhausted
 
 
 def _root() -> Path:
@@ -133,9 +135,9 @@ def _provider_ip(kwargs: dict[str, Any]) -> str | None:
 
 
 def _started_at(start: Any) -> str | None:
-    """Serialize the date while retaining its timezone for later analysis."""
+    """Convert LiteLLM's host-local naive timestamps to explicit UTC."""
 
-    return start.isoformat() if isinstance(start, datetime) else None
+    return start.astimezone(timezone.utc).isoformat() if isinstance(start, datetime) else None
 
 
 def _ttft_ms(kwargs: dict[str, Any], start: Any, end: Any) -> int | None:
@@ -231,7 +233,7 @@ def _provider_api_key(alias: str) -> str | None:
         return None
 
 
-def _classify_with_guardrail(settings: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, str]:
+def _classify_with_guardrail(settings: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
     """Classify content through an Ollama or OpenAI-compatible guardrail.
 
     El adaptador llama directamente al endpoint para evitar recursión a través
@@ -257,6 +259,8 @@ def _classify_with_guardrail(settings: dict[str, Any], messages: list[dict[str, 
     body = json.dumps({"model": provider_model, "messages": messages, "stream": False}).encode()
     request = urllib.request.Request(endpoint, data=body, headers=headers)
     try:
+        if budget_exhausted(_root() / "runtime", str(settings.get("model") or "")):
+            return {"status": "unavailable", "reason": "insufficient_credit: presupuesto del guardrail agotado"}
         with urllib.request.urlopen(request, timeout=float(settings.get("timeout", 8))) as response:
             payload = json.load(response)
         if protocol == "openai":
@@ -265,8 +269,14 @@ def _classify_with_guardrail(settings: dict[str, Any], messages: list[dict[str, 
         else:
             content = str(payload.get("message", {}).get("content", "")).strip()
         first = content.lower().splitlines()[0] if content else ""
-        return {"status": "warning" if first.startswith("unsafe") else "safe",
-                "reason": content or "Sin explicación del guardrail"}
+        verdict = {"status": "warning" if first.startswith("unsafe") else "safe",
+                   "reason": content or "Sin explicación del guardrail"}
+        usage = payload.get("usage")
+        if protocol == "ollama" and "prompt_eval_count" in payload:
+            usage = {"prompt_tokens": payload["prompt_eval_count"], "completion_tokens": payload.get("eval_count", 0)}
+        if isinstance(usage, dict):
+            verdict["usage"] = usage
+        return verdict
     except Exception as exc:  # La seguridad en modo aviso jamás debe bloquear el modelo principal.
         return {"status": "unavailable", "reason": f"Guardrail no disponible: {exc}"}
 
@@ -285,10 +295,13 @@ class DashboardLogger(CustomLogger):
         runtime = _runtime_settings()
         settings = runtime.get("guardrail") or {}
         target = str(data.get("model") or "")
+        if await asyncio.to_thread(budget_exhausted, _root() / "runtime", target):
+            raise HTTPException(402, f"insufficient_credit: presupuesto agotado para {target}")
         parameter_settings = (runtime.get("model_parameters") or {}).get(target) or {}
         configured = parameter_settings.get("configured") or {}
         _merge_parameters(data, configured, parameter_settings.get("policy") == "model_wins")
         metadata = dict(data.get("metadata") or {})
+        metadata["dashboard_budget_checked"] = target
         metadata["dashboard_effective_parameters"] = _effective_parameters(data)
         metadata["dashboard_parameter_policy"] = parameter_settings.get("policy", "caller_wins")
         data["metadata"] = metadata
@@ -334,6 +347,15 @@ class DashboardLogger(CustomLogger):
         if provider_model:
             data["model"] = provider_model
         return data
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        """Check the selected model again when LiteLLM routes to a fallback."""
+        metadata = kwargs.get("metadata") or kwargs.get("litellm_metadata") or {}
+        target = metadata.get("model_group")
+        if target and target != metadata.get("dashboard_budget_checked"):
+            if await asyncio.to_thread(budget_exhausted, _root() / "runtime", str(target)):
+                raise HTTPException(402, f"insufficient_credit: presupuesto agotado para {target}")
+        return None
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         """Normalize and persist a successful response without blocking the client."""

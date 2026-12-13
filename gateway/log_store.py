@@ -107,8 +107,9 @@ def insert_log(db_path: Path, model: str, status: str, duration_ms: int | None,
     safe_response = safe_value(response)
     safe_parameters = safe_value(parameters)
     usage = safe_response.get("usage", {}) if isinstance(safe_response, dict) else {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0) if isinstance(usage, dict) else 0
-    completion_tokens = int(usage.get("completion_tokens") or 0) if isinstance(usage, dict) else 0
+    usage = usage if isinstance(usage, dict) else {}
+    prompt_tokens = _token_count(usage, "prompt_tokens", "input_tokens")
+    completion_tokens = _token_count(usage, "completion_tokens", "output_tokens")
     with connect(db_path) as connection:
         connection.execute(
             """INSERT INTO requests(
@@ -123,6 +124,16 @@ def insert_log(db_path: Path, model: str, status: str, duration_ms: int | None,
              json.dumps(safe_parameters, ensure_ascii=False, default=str),
              prompt_tokens, completion_tokens),
         )
+
+
+def _token_count(usage: dict[str, Any], primary: str, alternate: str) -> int:
+    value = usage.get(primary)
+    if value is None:
+        value = usage.get(alternate)
+    try:
+        return max(0, min(int(value), 2**63 - 1))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def read_logs(db_path: Path, model: str, limit: int = 100) -> list[dict[str, Any]]:
