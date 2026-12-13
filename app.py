@@ -232,12 +232,14 @@ bootstrap_private_environment()
 import asyncio
 from contextlib import asynccontextmanager
 from contextlib import suppress
+from copy import deepcopy
 import hmac
 import hashlib
 import json
 import re
 import secrets
 import time
+from urllib.parse import urlsplit
 from typing import Any, Optional
 
 import httpx
@@ -249,6 +251,8 @@ from decimal import Decimal
 from pydantic import BaseModel, Field
 
 from gateway.core import GatewayManager, environment_port
+from gateway.embedding import apply_embedding_defaults, is_embedqa
+from gateway.model_probe import ProbeRejected, run_probe
 from gateway.cloudera import ClouderaCatalog
 from gateway.edge import EdgeProxy, public_gateway_port
 from gateway.excel_export import build_logs_xlsx
@@ -903,6 +907,11 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
         })
         if model.remote_model.strip():
             model_info["dashboard_remote_model"] = model.remote_model.strip()
+    if model.embedding_input_type:
+        if model.embedding_input_type not in {"query", "passage"}:
+            raise RuntimeError("El tipo de entrada de embeddings debe ser query o passage")
+        model_info["dashboard_embedding_input_type"] = model.embedding_input_type
+    apply_embedding_defaults(name, params, model_info)
     if model_info:
         entry["model_info"] = model_info
     # The manager removes this marker before writing YAML. It distinguishes the
@@ -937,18 +946,10 @@ def _consume_model_validation(entry: dict[str, object], token: str) -> None:
         raise RuntimeError("Prueba el modelo con todos sus parámetros antes de guardarlo; la validación dura 15 minutos")
 
 
-def _resolved_model_api_key(params: dict[str, Any]) -> str:
-    reference = str(params.get("api_key") or "")
-    if not reference.startswith("os.environ/"):
-        return reference
-    name = reference.removeprefix("os.environ/")
-    return os.environ.get(name, "") or cloudera.environment().get(name, "")
-
-
 def _candidate_parameters(entry: dict[str, Any]) -> dict[str, Any]:
     """Reproduce callback merging so the probe uses identical values."""
 
-    params = dict(entry.get("litellm_params") or {})
+    params = deepcopy(entry.get("litellm_params") or {})
     configured = {
         key: value for key, value in params.items()
         if key not in {"api_base", "api_key", "drop_params", "max_parallel_requests",
@@ -963,97 +964,57 @@ def _candidate_parameters(entry: dict[str, Any]) -> dict[str, Any]:
     return configured
 
 
-async def _probe_model_candidate(model: ModelCreate, entry: dict[str, Any]) -> dict[str, Any]:
-    """Run minimal inference directly against the candidate deployment."""
-
-    params = dict(entry.get("litellm_params") or {})
-    info = dict(entry.get("model_info") or {})
-    backend = str(info.get("dashboard_backend_profile") or model.serving_engine or "auto").lower()
-    provider_model = str(params.get("model") or "")
-    api_base = str(params.get("api_base") or "").rstrip("/")
-    key = _resolved_model_api_key(params)
-    configured = _candidate_parameters(entry)
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+async def _probe_model_candidate(model: ModelCreate, entry: dict[str, Any], *,
+                                 has_chat_template: bool = True) -> dict[str, Any]:
+    """Validate a draft through a private instance of the production proxy."""
+    params = entry["litellm_params"]
+    info = entry.get("model_info") or {}
+    alias = entry["model_name"]
+    backend = str(info.get("dashboard_backend_profile") or model.serving_engine).lower()
+    embedding = "embed" in f"{model.task} {params['model']} {alias}".lower() or "bge-" in params["model"].lower()
     timeout = float(params.get("timeout") or 120)
-    embedding = "embed" in f"{model.task} {provider_model}".lower() or "bge-" in provider_model.lower()
-
     if backend == "triton":
         if not model.validation_payload:
             raise RuntimeError("Triton requiere un JSON de prueba con sus inputs/tensores antes de activarlo")
-        path = model.validation_path.strip() or f"/v2/models/{provider_model.rsplit('/', 1)[-1]}/infer"
-        if not path.startswith("/") or ".." in path or "://" in path:
+        path = model.validation_path.strip() or f"/v2/models/{params['model'].rsplit('/', 1)[-1]}/infer"
+        parts = urlsplit(path)
+        if not path.startswith("/") or parts.netloc or ".." in parts.path or parts.scheme:
             raise RuntimeError("La ruta de prueba Triton debe ser relativa y comenzar por /")
-        url, payload = f"{api_base}{path}", model.validation_payload
-    elif provider_model.startswith("ollama/") or backend == "ollama":
-        url = f"{api_base or 'http://localhost:11434'}/api/embed" if embedding else f"{api_base or 'http://localhost:11434'}/api/chat"
-        payload = {"model": provider_model.removeprefix("ollama/"), "stream": False}
-        if embedding:
-            payload["input"] = "Prueba de configuración"
-        else:
-            payload["messages"] = [{"role": "user", "content": "Responde solamente OK"}]
-        options = dict(configured.pop("extra_body", {}) or {})
-        options.update(configured)
-        if "max_tokens" in options:
-            options["num_predict"] = options.pop("max_tokens")
-        if options:
-            payload["options"] = options
-    elif provider_model.startswith("cloudera_workbench/") or backend == "workbench":
-        from gateway.workbench_provider import _embedding_request_body, _endpoint_auth, _request_body
-        url, body_access_key, bearer = _endpoint_auth(api_base, key or None)
-        if bearer:
-            headers["Authorization"] = f"Bearer {bearer}"
-        else:
-            headers.pop("Authorization", None)
-        if embedding:
-            payload = _embedding_request_body(
-                ["Prueba de configuración"],
-                {**configured, "extra_body": configured.get("extra_body", {})},
-            )
-        else:
-            payload = _request_body(
-                [{"role": "user", "content": "Responde solamente OK"}],
-                {**configured, "extra_body": configured.get("extra_body", {})},
-            )
-        if body_access_key:
-            payload["accessKey"] = body_access_key
+        base = str(params.get("api_base") or "").rstrip("/")
+        if not base:
+            raise RuntimeError("Falta API base para probar el deployment Triton")
+        status, body = await _probe_passthrough(f"{base}{path}", params.get("api_key"), model.validation_payload, timeout)
     else:
-        base = api_base or "https://api.openai.com/v1"
-        endpoint = "embeddings" if embedding else "chat/completions"
-        url = base if base.endswith(f"/{endpoint}") else f"{base}/{endpoint}"
-        payload = {"model": provider_model.removeprefix("openai/")}
         if embedding:
-            payload["input"] = "Prueba de configuración"
+            route, payload = "/v1/embeddings", {"model": alias, "input": ["Prueba de configuración"]}
+        elif not has_chat_template:
+            route, payload = "/v1/completions", {"model": alias, "prompt": "OK", "max_tokens": 1}
         else:
-            payload["messages"] = [{"role": "user", "content": "Responde solamente OK"}]
-        extra_body = configured.pop("extra_body", {})
-        payload.update(configured)
-        if isinstance(extra_body, dict):
-            payload.update(extra_body)
+            route = "/v1/chat/completions"
+            payload = {"model": alias, "messages": [{"role": "user", "content": "Responde solamente OK"}]}
+        config = {"model_list": [{key: value for key, value in entry.items() if not key.startswith("_dashboard_")}]}
+        status, body = await asyncio.to_thread(run_probe, manager, config, route, payload, timeout)
+        if embedding:
+            data = body.get("data") if isinstance(body, dict) else None
+            vector = data[0].get("embedding") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+            if not isinstance(vector, (list, str)) or not vector:
+                raise RuntimeError("LiteLLM no devolvió un vector de embedding en la prueba")
+    return {"status": status, "parameters": _candidate_parameters(entry),
+            "response_type": type(body).__name__, "via": "LiteLLM"}
 
-    if not url:
-        raise RuntimeError("Falta API base para probar el deployment")
-    tls_verify = cloudera.tls_verification_for(
-        str(params.get("api_key") or ""), api_base, as_context=True,
-    )
-    try:
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            verify=True if tls_verify is None else tls_verify,
-        ) as client:
-            response = await client.post(url, json=payload, headers=headers)
-    except httpx.RequestError as exc:
-        raise RuntimeError(f"No se pudo conectar con el modelo: {exc}") from exc
-    if response.is_error:
-        detail = response.text[:1500]
-        raise RuntimeError(f"El modelo rechazó la prueba de parámetros (HTTP {response.status_code}): {detail}")
-    try:
-        body = response.json()
-    except ValueError as exc:
-        raise RuntimeError("El modelo respondió, pero no devolvió JSON válido") from exc
-    return {"status": response.status_code, "parameters": _candidate_parameters(entry),
-            "response_type": type(body).__name__}
+
+async def _probe_passthrough(target: str, api_key: str | None,
+                            payload: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
+    """Keep predictive readiness and Triton tensor probes inside LiteLLM too."""
+    route = f"/ia-probe-{secrets.token_urlsafe(24)}"
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    config = {"model_list": [], "general_settings": {"pass_through_endpoints": [{
+        "path": route, "target": target, "auth": True, "forward_headers": False,
+        "methods": ["GET" if payload is None else "POST"], "headers": headers, "timeout": timeout,
+    }]}}
+    return await asyncio.to_thread(run_probe, manager, config, route, payload, timeout)
 
 
 @app.get("/", include_in_schema=False)
@@ -1342,17 +1303,54 @@ def save_cloudera_model_token(connection_id: str, external_id: str, credential: 
 
 
 @app.post("/api/cloudera/connections/{connection_id}/probe-model")
-def probe_cloudera_model(connection_id: str, model: ClouderaModelProbe):
-    """Run a minimal probe with the discovered URL and task type."""
+async def probe_cloudera_model(connection_id: str, model: ClouderaModelProbe):
+    """Test a discovered deployment through LiteLLM before adding its alias."""
 
     try:
-        return cloudera.probe_model(connection_id, model.external_id, model.url, model.protocol,
-                                    model.model_name, model.task, model.has_chat_template,
-                                    model.serving_engine, model.requires_input_type)
+        context = cloudera.probe_model_context(connection_id, model.external_id, model.url)
     except KeyError as exc:
         raise HTTPException(404, "Conexión Cloudera no encontrada") from exc
     except RuntimeError as exc:
         raise HTTPException(422, str(exc)) from exc
+    kind, variable = context.pop("kind"), context.pop("api_key_env")
+    workbench_mode = context.pop("workbench_input_type")
+    result = {**context, "probe_url": model.url, "via": "LiteLLM"}
+    if context.get("token_expired"):
+        return {**result, "ok": False, "reachable": False, "message": "La credencial está caducada; no se envió ninguna petición"}
+    started = time.monotonic()
+    try:
+        if model.protocol == "open-inference":
+            if "/v2/models/" not in model.url:
+                raise RuntimeError("No se conoce una ruta de readiness Triton para este endpoint")
+            readiness = model.url.split("/v2/models/", 1)[0] + "/v2/health/ready"
+            status, _ = await _probe_passthrough(readiness, f"os.environ/{variable}" if variable else None, None, 20)
+            contract = "triton-readiness"
+        else:
+            raw_model = model.model_name or model.external_id
+            asymmetric = kind == "inference" and (model.requires_input_type or (
+                model.serving_engine not in {"vllm", "triton"} and is_embedqa(raw_model, model.url)))
+            if asymmetric:
+                raw_model = re.sub(r"-(query|passage)$", "", raw_model, flags=re.IGNORECASE)
+            embedding = asymmetric or "embed" in f"{model.task} {raw_model}".lower()
+            input_type = workbench_mode if kind == "workbench" and embedding else "query" if asymmetric else ""
+            draft = ModelCreate(
+                model_name="ia-discovery-probe",
+                model=f"{'cloudera_workbench' if kind == 'workbench' else 'openai'}/{raw_model}",
+                api_base=(model.url if kind == "workbench" else
+                          re.sub(r"/(chat/completions|completions|embeddings)/?$", "", model.url)),
+                api_key_env=variable, source="cloudera", cloudera_kind=kind,
+                serving_engine=model.serving_engine, task="embedding" if embedding else model.task,
+                embedding_input_type=input_type, default_max_tokens=None if embedding else 1, timeout=20,
+            )
+            response = await _probe_model_candidate(draft, _model_entry(draft), has_chat_template=model.has_chat_template)
+            status, contract = response["status"], "nim-embedding-query" if asymmetric else model.protocol
+        return {**result, "ok": True, "reachable": True, "http_status": status,
+                "probe_contract": contract, "latency_ms": round((time.monotonic() - started) * 1000),
+                "message": "Prueba completada a través de LiteLLM"}
+    except ProbeRejected as exc:
+        return {**result, "ok": False, "reachable": True, "http_status": exc.status, "message": str(exc)}
+    except RuntimeError as exc:
+        return {**result, "ok": False, "reachable": False, "http_status": None, "message": str(exc)}
 
 
 @app.put("/api/config/guardrail")

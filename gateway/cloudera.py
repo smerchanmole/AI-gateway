@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 from datetime import datetime, timezone
+from gateway.embedding import is_embedqa
 
 
 class ClouderaCatalog:
@@ -93,7 +94,7 @@ class ClouderaCatalog:
             engine, source = "vllm", "metadata"
         elif re.search(r"(^|[^a-z])nim([^a-z]|$)", all_metadata):
             engine, source = "nim", "metadata"
-        elif any(marker in lowered_model for marker in ("nv-embedqa", "nv-rerankqa")):
+        elif is_embedqa(lowered_model, lowered_url) or "nv-rerankqa" in lowered_model:
             engine, source = "nim", "model"
         elif "openai" in api_standard.lower() or "/v1" in lowered_url:
             engine, source = "openai-compatible", "protocol"
@@ -114,7 +115,7 @@ class ClouderaCatalog:
         asymmetric_embedding = (
             task_family == "embedding"
             and engine == "nim"
-            and any(marker in canonical_model.lower() for marker in ("embedqa", "retriever"))
+            and (is_embedqa(canonical_model, lowered_url) or "retriever" in canonical_model.lower())
         )
         return {
             "serving_engine": engine,
@@ -1119,13 +1120,7 @@ class ClouderaCatalog:
         La única prueba concluyente es usar el contrato y la URL anunciados por
         ``listEndpoints``/``describeEndpoint``; limitamos la salida a un token.
         """
-        connection = self._connection_record(connection_id)
-        if not connection: raise KeyError(connection_id)
-        endpoint = urllib.parse.urlparse(url)
-        connection_host = urllib.parse.urlparse(connection["url"]).hostname
-        allowed_hosts = {connection_host, f"modelservice.{connection_host}" if connection_host else None}
-        if endpoint.scheme not in {"http", "https"} or endpoint.hostname not in allowed_hosts:
-            raise RuntimeError("La URL del modelo no pertenece a la conexión Cloudera seleccionada")
+        connection = self._probe_connection(connection_id, url)
         token, source, metadata = self.model_credential(connection_id, external_id)
         if metadata.get("token_expired"):
             return {"ok": False, "reachable": False, "credential_source": source, **metadata,
@@ -1217,6 +1212,31 @@ class ClouderaCatalog:
         except OSError as exc:
             return {"ok": False, "reachable": False, "http_status": None, "credential_source": source,
                     "probe_url": target, **metadata, "message": f"No se pudo conectar con el endpoint: {exc}"}
+
+    def _probe_connection(self, connection_id: str, url: str) -> dict[str, Any]:
+        connection = self._connection_record(connection_id)
+        if not connection:
+            raise KeyError(connection_id)
+        endpoint = urllib.parse.urlparse(url)
+        connection_host = urllib.parse.urlparse(connection["url"]).hostname
+        allowed_hosts = {connection_host, f"modelservice.{connection_host}" if connection_host else None}
+        if endpoint.scheme not in {"http", "https"} or endpoint.hostname not in allowed_hosts or endpoint.username is not None:
+            raise RuntimeError("La URL del modelo no pertenece a la conexión Cloudera seleccionada")
+        return connection
+
+    def probe_model_context(self, connection_id: str, external_id: str, url: str) -> dict[str, Any]:
+        """Return discovery probe options without exposing provider credentials."""
+        connection = self._probe_connection(connection_id, url)
+        token, source, metadata = self.model_credential(connection_id, external_id)
+        kind = str(connection["kind"])
+        if kind == "workbench_app":
+            variable = self.workbench_app_environment_name(connection_id) if token else ""
+        elif source == "Token del modelo":
+            variable = self.environment_name(connection_id, external_id)
+        else:
+            variable = self.connection_environment_name(connection_id)
+        return {**metadata, "credential_source": source, "api_key_env": variable, "kind": kind,
+                "workbench_input_type": connection.get("workbench_input_type") or "query"}
 
     @staticmethod
     def environment_name(connection_id: str, external_id: str) -> str:
@@ -1398,7 +1418,7 @@ class ClouderaCatalog:
                 profile = self._endpoint_profile(merged)
                 api_standard = str(merged.get("api_standard") or merged.get("apiStandard") or "").lower()
                 endpoint_url = str(merged.get("url") or "")
-                task = str(merged.get("task") or "")
+                task = str(merged.get("task") or profile["task_family"])
                 chat_value = merged.get("has_chat_template", merged.get("hasChatTemplate"))
                 has_chat_template = (bool(chat_value) if chat_value is not None else
                                      endpoint_url.rstrip("/").endswith("/v1") and "embed" not in task.lower())

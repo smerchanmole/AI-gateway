@@ -30,6 +30,7 @@ from typing import Any
 import yaml
 import psutil
 from gateway.proxy_keys import internal_proxy_key
+from gateway.embedding import apply_embedding_defaults
 
 
 def _cgroup_cpu_limit(
@@ -92,8 +93,18 @@ def _cgroup_cpu_limit(
     return min(candidates) if candidates else None
 
 
-def _effective_cpu_count() -> int | float:
-    """Report CPUs usable by this process, respecting pod/container limits."""
+def _cloudera_cpu_allocation() -> float | None:
+    """Read the Workbench engine allocation, which can be a CPU request."""
+    raw = os.environ.get("CDSW_CPU_MILLICORES", "").strip()
+    try:
+        millicores = int(raw)
+        return millicores / 1000 if millicores > 0 else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _effective_cpu_count(*, include_cloudera_allocation: bool = True) -> int | float:
+    """Return the CPU baseline for utilization, bounded by runtime limits."""
 
     candidates: list[float] = []
     host_count = psutil.cpu_count(logical=True)
@@ -113,6 +124,8 @@ def _effective_cpu_count() -> int | float:
     quota = _cgroup_cpu_limit()
     if quota and quota > 0:
         candidates.append(quota)
+    if include_cloudera_allocation and (allocated := _cloudera_cpu_allocation()) is not None:
+        candidates.append(allocated)
     effective = max(min(candidates), 0.001) if candidates else 1.0
     rounded = round(effective, 3)
     return int(rounded) if rounded.is_integer() else rounded
@@ -145,11 +158,12 @@ def _model_mode(entry: dict[str, Any]) -> str:
 class GatewayManager:
     """Orchestrate LiteLLM while keeping ``config.yaml`` as the immutable source of truth."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, probe_runtime: Path | None = None, port: int | None = None) -> None:
         """Centralize every generated path under ``runtime/``."""
         self.root = root.resolve()
-        self.source_config = self.root / "config.yaml"
-        self.runtime_dir = self.root / "runtime"
+        self.credential_runtime = self.root / "runtime"
+        self.runtime_dir = probe_runtime if probe_runtime is not None else self.credential_runtime
+        self.source_config = (self.runtime_dir if probe_runtime is not None else self.root) / "config.yaml"
         self.active_config = self.runtime_dir / "active_config.yaml"
         self.state_file = self.runtime_dir / "state.json"
         self.gateway_access_file = self.runtime_dir / "gateway-access.json"
@@ -160,7 +174,7 @@ class GatewayManager:
         self.host = "127.0.0.1"
         # LiteLLM never binds the port published by Cloudera. The proxy owns
         # that single port and forwards /v1 directly to this internal upstream.
-        self.port = environment_port("IA_GATEWAY_LITELLM_PORT", 14000)
+        self.port = port if port is not None else environment_port("IA_GATEWAY_LITELLM_PORT", 14000)
         self._metric_processes: dict[int, psutil.Process] = {}
         self._ollama_metric_processes: dict[int, psutil.Process] = {}
         self._config_lock = threading.RLock()
@@ -362,7 +376,7 @@ class GatewayManager:
         visit(config)
         names = [str(item["model_name"]) for item in config["model_list"]]
         from gateway.cloudera import ClouderaCatalog
-        local_credentials = ClouderaCatalog(self.runtime_dir).environment()
+        local_credentials = ClouderaCatalog(self.credential_runtime).environment()
         return {"valid": True, "model_count": len(names), "models": names,
                 "missing_environment_variables": sorted(v for v in referenced if not os.environ.get(v) and not local_credentials.get(v))}
 
@@ -736,7 +750,9 @@ class GatewayManager:
             self._ollama_metric_processes = {
                 pid: process for pid, process in self._ollama_metric_processes.items() if pid in live_pids
             }
-            return round(cpu / _effective_cpu_count(), 1)
+            # Ollama is discovered separately and may run outside the CAI
+            # engine's requested allocation.
+            return round(cpu / _effective_cpu_count(include_cloudera_allocation=False), 1)
         except (psutil.Error, OSError, PermissionError):
             return None
 
@@ -827,7 +843,7 @@ class GatewayManager:
         ]
         visit(source)
         from gateway.cloudera import ClouderaCatalog
-        local_credentials = ClouderaCatalog(self.runtime_dir).environment()
+        local_credentials = ClouderaCatalog(self.credential_runtime).environment()
         # Provider credentials remain externally supplied. The gateway master
         # key is application-managed and therefore never counts as missing.
         optional = {"LITELLM_MASTER_KEY", "DATABASE_URL"}
@@ -840,7 +856,7 @@ class GatewayManager:
         """Generate a filtered configuration and load the callback beside it."""
         config = self._source()
         from gateway.cloudera import ClouderaCatalog
-        cloudera_catalog = ClouderaCatalog(self.runtime_dir)
+        cloudera_catalog = ClouderaCatalog(self.credential_runtime)
         dashboard_settings = config.pop("dashboard_settings", {}) or {}
         disabled = set(self._state().get("disabled_models", []))
         config["model_list"] = [
@@ -879,6 +895,7 @@ class GatewayManager:
             )
             if tls_verify is not None:
                 params["ssl_verify"] = tls_verify
+            apply_embedding_defaults(public_name, params, model_info)
             configured = {
                 key: value for key, value in params.items()
                 if key not in {"api_base", "api_key", "drop_params", "max_parallel_requests",
@@ -1026,7 +1043,7 @@ class GatewayManager:
         """
         env = os.environ.copy()
         from gateway.cloudera import ClouderaCatalog
-        env.update(ClouderaCatalog(self.runtime_dir).environment())
+        env.update(ClouderaCatalog(self.credential_runtime).environment())
         env.pop("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", None)
         env["LITELLM_MASTER_KEY"] = self.litellm_api_key()
         env.pop("DATABASE_URL", None)
@@ -1035,6 +1052,7 @@ class GatewayManager:
         # upstream retries to fetch model metadata. The wheel ships a snapshot.
         env.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         env["IA_GATEWAY_ROOT"] = str(self.root)
+        env["IA_GATEWAY_RUNTIME_DIR"] = str(self.runtime_dir)
         # LiteLLM 1.83 does not always propagate a deployment's `ssl_verify:
         # false` to its shared OpenAI/aiohttp client. Communicate only hosts that
         # explicitly requested it; TLS verification is never disabled for Cloud

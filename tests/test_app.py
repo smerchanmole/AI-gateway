@@ -1,13 +1,15 @@
 from fastapi.testclient import TestClient
 from datetime import date
+from pathlib import Path
 import asyncio
 import json
-import ssl
 import pytest
+import yaml
 
 import app as dashboard
 from gateway.auth import AuthStore
 from gateway.cloudera import ClouderaCatalog
+from gateway.core import GatewayManager
 from gateway.log_store import daily_log_path, insert_log
 from gateway.tls import ensure_self_signed_certificate
 
@@ -778,25 +780,21 @@ def test_guided_model_probe_reuses_cloudera_private_ca(tmp_path, monkeypatch):
     entry = dashboard._model_entry(model)
     captured = {}
 
-    class Response:
-        status_code = 200
-        is_error = False
-        def json(self): return {"data": []}
+    def run(_manager, config, route, payload, _timeout):
+        manager = GatewayManager(tmp_path)
+        manager.source_config.write_text(yaml.safe_dump(config), encoding="utf-8")
+        manager._write_active_config()
+        captured.update(route=route, payload=payload, active=yaml.safe_load(manager.active_config.read_text()))
+        return 200, {"choices": []}
 
-    class Client:
-        def __init__(self, **kwargs): captured.update(kwargs)
-        async def __aenter__(self): return self
-        async def __aexit__(self, *_args): return False
-        async def post(self, *_args, **_kwargs): return Response()
-
-    monkeypatch.setattr(dashboard, "cloudera", catalog)
-    monkeypatch.setattr(dashboard.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(dashboard, "run_probe", run)
     result = asyncio.run(dashboard._probe_model_candidate(model, entry))
 
     assert result["status"] == 200
-    assert isinstance(captured["verify"], ssl.SSLContext)
-    assert captured["verify"].check_hostname is True
-    assert captured["verify"].verify_mode == ssl.CERT_REQUIRED
+    verify = captured["active"]["model_list"][0]["litellm_params"]["ssl_verify"]
+    assert Path(verify).read_text() == certificate.read_text()
+    assert captured["route"] == "/v1/chat/completions"
+    assert captured["payload"]["model"] == "private-model"
 
 
 def test_cai_gpt_oss_probe_sends_complete_remote_model_identifier(monkeypatch):
@@ -809,25 +807,61 @@ def test_cai_gpt_oss_probe_sends_complete_remote_model_identifier(monkeypatch):
     entry = dashboard._model_entry(model)
     captured = {}
 
-    class Response:
-        status_code = 200
-        is_error = False
-        def json(self): return {"choices": []}
+    def run(_manager, config, route, payload, _timeout):
+        captured.update(config=config, route=route, payload=payload)
+        return 200, {"choices": []}
 
-    class Client:
-        def __init__(self, **_kwargs): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *_args): return False
-        async def post(self, url, json, **_kwargs):
-            captured.update({"url": url, "json": json})
-            return Response()
-
-    monkeypatch.setattr(dashboard.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(dashboard, "run_probe", run)
     result = asyncio.run(dashboard._probe_model_candidate(model, entry))
 
-    assert result["status"] == 200
-    assert captured["url"].endswith("/chat/completions")
-    assert captured["json"]["model"] == "openai/gpt-oss-20b"
+    assert result["via"] == "LiteLLM"
+    assert captured["route"] == "/v1/chat/completions"
+    assert captured["payload"]["model"] == "gptoss20b"
+    assert captured["config"]["model_list"][0]["litellm_params"]["model"] == "openai/openai/gpt-oss-20b"
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("", "query"), ("query", "query"), ("passage", "passage")])
+def test_cai_embedqa_validation_sends_mode_automatically(monkeypatch, mode, expected):
+    model = dashboard.ModelCreate(
+        model_name="goes-llama-3-2-embedqa-1b", model="openai/nvidia/llama-3.2-nv-embedqa-1b-v2",
+        api_base="https://inference.example/endpoints/goes-llama-3-2-embedqa-1b/v1",
+        source="cloudera", cloudera_kind="inference", task="embedding",
+        embedding_input_type=mode,
+    )
+
+    def run(_manager, config, route, payload, _timeout):
+        params = config["model_list"][0]["litellm_params"]
+        assert route == "/v1/embeddings" and payload["model"] == model.model_name
+        assert params["encoding_format"] == "float"
+        assert params["extra_body"]["input_type"] == expected
+        return 200, {"data": [{"embedding": [0.1]}]}
+
+    monkeypatch.setattr(dashboard, "run_probe", run)
+    assert asyncio.run(dashboard._probe_model_candidate(model, dashboard._model_entry(model)))["status"] == 200
+
+
+def test_catalog_embedqa_probe_uses_litellm_and_connection_token(client, monkeypatch):
+    monkeypatch.setattr(dashboard.cloudera, "probe_model_context", lambda *_args: {
+        "kind": "inference", "credential_source": "CDP token", "api_key_env": "CLOUDERA_TEST_CDP_TOKEN",
+        "workbench_input_type": "passage", "token_expired": False,
+    })
+
+    def run(_manager, config, route, payload, _timeout):
+        params = config["model_list"][0]["litellm_params"]
+        assert route == "/v1/embeddings"
+        assert params["model"] == "openai/nvidia/llama-3.2-nv-embedqa-1b-v2"
+        assert params["api_key"] == "os.environ/CLOUDERA_TEST_CDP_TOKEN"
+        assert params["extra_body"]["input_type"] == "query"
+        return 200, {"data": [{"embedding": [0.1]}]}
+
+    monkeypatch.setattr(dashboard, "run_probe", run)
+    response = client.post("/api/cloudera/connections/test/probe-model", json={
+        "external_id": "goes-llama-3-2-embedqa-1b", "protocol": "openai",
+        "url": "https://inference.example/endpoints/goes-llama-3-2-embedqa-1b/v1",
+        "model_name": "nvidia/llama-3.2-nv-embedqa-1b-v2", "task": "embedding",
+    })
+    assert response.status_code == 200
+    assert response.json()["ok"] and response.json()["via"] == "LiteLLM"
 
 
 def test_cloudera_155_sp3_workbench_caps_guided_default_output(client):
@@ -902,7 +936,7 @@ def test_guided_workbench_embedding_serializes_input_contract():
     assert entry["model_info"]["dashboard_embedding_input_type"] == "passage"
 
 
-def test_workbench_embedding_validation_uses_direct_model_contract(monkeypatch):
+def test_workbench_embedding_validation_uses_litellm_adapter(monkeypatch):
     model = dashboard.ModelCreate(
         model_name="nemotron-passage",
         model="cloudera_workbench/nemotron-embed",
@@ -915,38 +949,21 @@ def test_workbench_embedding_validation_uses_direct_model_contract(monkeypatch):
     entry = dashboard._model_entry(model)
     captured = {}
 
-    class Catalog:
-        def environment(self):
-            return {"CLOUDERA_DIRECT_TOKEN": json.dumps({
-                "access_key": "model-access", "authorization": "user-api-key",
-            })}
-        def tls_verification_for(self, *_args, **_kwargs): return None
+    def run(_manager, config, route, payload, _timeout):
+        captured.update(config=config, route=route, payload=payload)
+        return 200, {"data": [{"embedding": [0.1, 0.2]}]}
 
-    class Response:
-        status_code = 200
-        is_error = False
-        def json(self): return {"response": {"embeddings": [[0.1, 0.2]]}}
-
-    class Client:
-        def __init__(self, **_kwargs): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *_args): return False
-        async def post(self, url, json, headers):
-            captured.update({"url": url, "json": json, "headers": headers})
-            return Response()
-
-    monkeypatch.setattr(dashboard, "cloudera", Catalog())
-    monkeypatch.setattr(dashboard.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(dashboard, "run_probe", run)
     result = asyncio.run(dashboard._probe_model_candidate(model, entry))
 
     assert result["status"] == 200
-    assert captured["url"] == "https://modelservice.ml-private.example/model"
-    assert captured["headers"]["Authorization"] == "Bearer user-api-key"
-    assert captured["json"] == {
-        "accessKey": "model-access",
-        "request": {"input": ["Prueba de configuración"], "input_type": "passage",
-                    "normalize": True, "batch_size": 1},
-    }
+    assert captured["route"] == "/v1/embeddings"
+    assert captured["payload"]["model"] == "nemotron-passage"
+    params = captured["config"]["model_list"][0]["litellm_params"]
+    assert params["model"] == "cloudera_workbench/nemotron-embed"
+    assert params["api_base"] == "https://modelservice.ml-private.example/model"
+    assert params["api_key"] == "os.environ/CLOUDERA_DIRECT_TOKEN"
+    assert params["extra_body"] == {"input_type": "passage", "normalize": True}
 
 
 def test_model_parameter_editor_exposes_backend_specific_controls():

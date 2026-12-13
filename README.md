@@ -69,7 +69,7 @@ The screenshot above is generated from the running application. Language and lig
 
 ### Models
 
-The inventory is the operational home page. A model card distinguishes the public alias from the provider model, displays whether it is chat or embeddings, and separates process state from endpoint health. LiteLLM CPU utilization is normalized against the CPUs actually available to the process: host CPU count, process affinity, and cgroup v1/v2 quotas are combined so a Kubernetes pod reports its assigned capacity instead of the node's cores. Remote CPU or VRAM values are never fabricated: unavailable remote metrics are labelled as such.
+The inventory is the operational home page. A model card distinguishes the public alias from the provider model, displays whether it is chat or embeddings, and separates process state from endpoint health. LiteLLM CPU utilization uses the smallest applicable value among the host CPU count, process affinity, cgroup v1/v2 quotas, and the Cloudera Workbench engine allocation (`CDSW_CPU_MILLICORES`, where `4000` means 4 vCPUs). An engine CPU request is a reporting baseline, so utilization can exceed 100% if the platform permits bursting above the allocation. Remote CPU or VRAM values are never fabricated: unavailable remote metrics are labelled as such.
 
 The control plane also performs one lightweight availability check every five minutes for every enabled alias currently loaded by LiteLLM. This server-side monitor continues when no browser is open, selects the chat or embeddings endpoint from the declared capability, prevents overlapping cycles, and labels the synthetic input as a periodic health check in the request log. Periodic checks bypass the content guardrail because they validate model availability rather than user content; the guardrail remains independently monitored as one of the loaded aliases.
 
@@ -637,6 +637,8 @@ model_list:
 ```
 
 Provider behaviour is version-sensitive. vLLM documents non-OpenAI sampling values under `extra_body`; NVIDIA NIM exposes an OpenAI-compatible API but reasoning depends on the selected model and chat template; Triton deployment settings must be changed server-side. Keep the compatibility profile explicit when upgrading Cloudera AI, LiteLLM, NIM, or vLLM and re-run the endpoint probe after each change.
+
+The **Test access** and pre-save validation actions send inference through an isolated loopback LiteLLM process using the same adapters as the live gateway. The draft stays outside the live model registry, and the probe logs are discarded when the probe ends. For NVIDIA EmbedQA, discovery recognizes the model identifier or the CAI endpoint name and offers separate query and document drafts. The gateway sends `input_type=query` for questions and `input_type=passage` for indexing. The published upstream model identifier remains unchanged. CAI catalogue discovery itself still uses the Cloudera management API.
 
 ### Parameter precedence, extras, validation, and advisor
 

@@ -33,6 +33,12 @@ def _root() -> Path:
     return Path(os.environ.get("IA_GATEWAY_ROOT", Path.cwd()))
 
 
+def _runtime_dir() -> Path:
+    """Read the isolated runtime for a draft probe, or the live runtime."""
+    override = os.environ.get("IA_GATEWAY_RUNTIME_DIR")
+    return Path(override) if override else _root() / "runtime"
+
+
 def _configure_private_ca() -> None:
     """Make LiteLLM's OpenAI/aiohttp client trust private certificate authorities.
 
@@ -69,7 +75,7 @@ def _log_path(start: Any) -> Path:
     """Assign the call to the daily file corresponding to its start time."""
 
     day = start.astimezone(ZoneInfo("Europe/Madrid")).date() if isinstance(start, datetime) else None
-    return daily_log_path(_root() / "runtime", day)
+    return daily_log_path(_runtime_dir(), day)
 
 
 def _model(kwargs: dict[str, Any]) -> str:
@@ -165,7 +171,7 @@ def _guardrail_settings() -> dict[str, Any]:
     """Read the runtime copy; an invalid file safely disables the filter."""
 
     try:
-        return json.loads((_root() / "runtime" / "dashboard_settings.json").read_text(encoding="utf-8")).get("guardrail", {})
+        return json.loads((_runtime_dir() / "dashboard_settings.json").read_text(encoding="utf-8")).get("guardrail", {})
     except (OSError, ValueError, TypeError):
         return {}
 
@@ -174,7 +180,7 @@ def _runtime_settings() -> dict[str, Any]:
     """Read dynamic rules; a failure must never prevent inference."""
 
     try:
-        value = json.loads((_root() / "runtime" / "dashboard_settings.json").read_text(encoding="utf-8"))
+        value = json.loads((_runtime_dir() / "dashboard_settings.json").read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError, TypeError):
         return {}
@@ -208,7 +214,7 @@ def _effective_parameters(data: dict[str, Any]) -> dict[str, Any]:
 def _provider_model(alias: str) -> str | None:
     """Resolve a public alias to Cloudera's strict model identifier."""
     try:
-        settings = json.loads((_root() / "runtime" / "dashboard_settings.json").read_text(encoding="utf-8"))
+        settings = json.loads((_runtime_dir() / "dashboard_settings.json").read_text(encoding="utf-8"))
         value = (settings.get("provider_models") or {}).get(alias)
         return str(value) if value else None
     except (OSError, ValueError, TypeError):
@@ -220,7 +226,7 @@ def _provider_api_key(alias: str) -> str | None:
 
     try:
         settings = json.loads(
-            (_root() / "runtime" / "dashboard_settings.json").read_text(encoding="utf-8")
+            (_runtime_dir() / "dashboard_settings.json").read_text(encoding="utf-8")
         )
         variable_name = (settings.get("provider_api_key_env") or {}).get(alias)
         if not variable_name:
@@ -259,7 +265,7 @@ def _classify_with_guardrail(settings: dict[str, Any], messages: list[dict[str, 
     body = json.dumps({"model": provider_model, "messages": messages, "stream": False}).encode()
     request = urllib.request.Request(endpoint, data=body, headers=headers)
     try:
-        if budget_exhausted(_root() / "runtime", str(settings.get("model") or "")):
+        if budget_exhausted(_runtime_dir(), str(settings.get("model") or "")):
             return {"status": "unavailable", "reason": "insufficient_credit: presupuesto del guardrail agotado"}
         with urllib.request.urlopen(request, timeout=float(settings.get("timeout", 8))) as response:
             payload = json.load(response)
@@ -295,7 +301,7 @@ class DashboardLogger(CustomLogger):
         runtime = _runtime_settings()
         settings = runtime.get("guardrail") or {}
         target = str(data.get("model") or "")
-        if await asyncio.to_thread(budget_exhausted, _root() / "runtime", target):
+        if await asyncio.to_thread(budget_exhausted, _runtime_dir(), target):
             raise HTTPException(402, f"insufficient_credit: presupuesto agotado para {target}")
         parameter_settings = (runtime.get("model_parameters") or {}).get(target) or {}
         configured = parameter_settings.get("configured") or {}
@@ -353,7 +359,7 @@ class DashboardLogger(CustomLogger):
         metadata = kwargs.get("metadata") or kwargs.get("litellm_metadata") or {}
         target = metadata.get("model_group")
         if target and target != metadata.get("dashboard_budget_checked"):
-            if await asyncio.to_thread(budget_exhausted, _root() / "runtime", str(target)):
+            if await asyncio.to_thread(budget_exhausted, _runtime_dir(), str(target)):
                 raise HTTPException(402, f"insufficient_credit: presupuesto agotado para {target}")
         return None
 

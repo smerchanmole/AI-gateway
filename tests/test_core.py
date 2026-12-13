@@ -77,11 +77,42 @@ def test_cgroup_v1_cpu_limit_supports_fractional_pod_cpu(tmp_path):
 
 
 def test_effective_cpu_count_prefers_affinity_and_cgroup_limit(monkeypatch):
+    monkeypatch.delenv("CDSW_CPU_MILLICORES", raising=False)
     monkeypatch.setattr("gateway.core.psutil.cpu_count", lambda logical=True: 28)
     monkeypatch.setattr("gateway.core.os.sched_getaffinity", lambda _pid: set(range(8)), raising=False)
     monkeypatch.setattr("gateway.core._cgroup_cpu_limit", lambda: 3.5)
 
     assert _effective_cpu_count() == 3.5
+
+
+def test_workbench_cpu_allocation_on_a_node_without_a_cpu_quota(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.core.psutil.cpu_count", lambda logical=True: 16)
+    monkeypatch.setattr("gateway.core.os.sched_getaffinity", lambda _pid: set(range(16)), raising=False)
+    monkeypatch.setattr("gateway.core._cgroup_cpu_limit", lambda: None)
+    monkeypatch.setenv("CDSW_CPU_MILLICORES", "4000")
+
+    manager = make_manager(tmp_path)
+    process = SimpleNamespace(pid=123, children=lambda **_: [], cpu_percent=lambda **_: 200,
+                              memory_info=lambda: SimpleNamespace(rss=1024**3))
+    monkeypatch.setattr("gateway.core.psutil.Process", lambda _pid: process)
+
+    assert manager._metrics(None)["cores"] == 4
+    assert manager._metrics(123) == {"cores": 4, "cpu_percent": 50.0, "memory_gb": 1.0}
+    assert _effective_cpu_count(include_cloudera_allocation=False) == 16
+
+
+def test_workbench_cpu_allocation_respects_fractional_and_stricter_limits(monkeypatch):
+    monkeypatch.setattr("gateway.core.psutil.cpu_count", lambda logical=True: 16)
+    monkeypatch.setattr("gateway.core.os.sched_getaffinity", lambda _pid: set(range(16)), raising=False)
+    monkeypatch.setattr("gateway.core._cgroup_cpu_limit", lambda: 2)
+
+    monkeypatch.setenv("CDSW_CPU_MILLICORES", "4000")
+    assert _effective_cpu_count() == 2
+    monkeypatch.setenv("CDSW_CPU_MILLICORES", "1500")
+    assert _effective_cpu_count() == 1.5
+    for invalid in ("", "unknown", "0", "-1000"):
+        monkeypatch.setenv("CDSW_CPU_MILLICORES", invalid)
+        assert _effective_cpu_count() == 2
 
 
 def test_disable_model_filters_runtime_config(tmp_path):

@@ -260,6 +260,18 @@ def test_endpoint_profile_prefers_explicit_vllm_and_detects_triton_route():
     assert triton["task_family"] == "inference"
 
 
+def test_cai_endpoint_slug_identifies_nim_embedqa_when_model_metadata_is_sparse():
+    profile = ClouderaCatalog._endpoint_profile({
+        "model_name": "custom-name",
+        "url": "https://ml.example/namespaces/serving-default/endpoints/goes-llama-3-2-embedqa-1b/v1",
+    })
+
+    assert profile["serving_engine"] == "nim"
+    assert profile["task_family"] == "embedding"
+    assert profile["requires_input_type"] is True
+    assert profile["embedding_input_types"] == ["query", "passage"]
+
+
 def test_endpoint_profile_recognizes_nim_runtime_wrapping_triton():
     profile = ClouderaCatalog._endpoint_profile({
         "url": "https://ml.example/endpoints/embedqa/v1/embeddings",
