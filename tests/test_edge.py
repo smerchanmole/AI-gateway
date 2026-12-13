@@ -1,5 +1,5 @@
 from gateway.edge import EdgeProxy, public_gateway_port
-from gateway.edge_server import forwarded_headers, upstream_port
+from gateway.edge_server import forwarded_headers, inference_route, upstream_port
 from multidict import CIMultiDict
 from types import SimpleNamespace
 
@@ -61,3 +61,11 @@ def test_proxy_preserves_envoy_external_ip_in_internal_header():
 
     assert headers["X-IA-Gateway-Client-IP"] == "198.51.100.27"
     assert headers["X-Forwarded-For"] == "198.51.100.27"
+def test_only_inference_routes_are_allowed_to_use_the_internal_key():
+    assert inference_route("POST", "/v1/chat/completions")
+    assert inference_route("POST", "/v1/embeddings")
+    assert inference_route("GET", "/v1/models")
+    assert not inference_route("POST", "/v1/key/generate")
+    assert not inference_route("POST", "/v1/models")
+    assert not inference_route("GET", "/v1/models/..")
+    assert not inference_route("GET", "/v1/models/../key/info")

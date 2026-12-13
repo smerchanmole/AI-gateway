@@ -111,7 +111,7 @@ def test_quick_test_propagates_external_ip_to_litellm(monkeypatch, client):
     }])
     monkeypatch.setattr(dashboard.manager, "is_running", lambda: True)
     monkeypatch.setattr(dashboard.manager, "active_model_names", lambda: ["modelo"])
-    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "sk-quick-test")
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-quick-test")
     monkeypatch.setattr(dashboard.httpx, "AsyncClient", lambda **_kwargs: Client())
 
     response = client.post(
@@ -144,19 +144,15 @@ def test_manual_token_renewal_records_controlled_error(monkeypatch, client):
 
 
 def test_gateway_auth_headers_ignore_legacy_general_key(monkeypatch):
-    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-legacy")
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-loopback")
 
-    assert dashboard.gateway_auth_headers() == {}
-
-
-def test_gateway_auth_headers_allow_disabled_master_key(monkeypatch):
-    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "")
-
-    assert dashboard.gateway_auth_headers() == {}
+    assert dashboard.gateway_auth_headers() == {"Authorization": "Bearer sk-loopback"}
 
 
 def test_gateway_auth_headers_use_application_managed_key(monkeypatch):
-    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "sk-managed")
+    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "sk-public")
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-managed")
 
     assert dashboard.gateway_auth_headers() == {"Authorization": "Bearer sk-managed"}
 
@@ -403,7 +399,7 @@ def test_benchmark_starts_against_internal_gateway(monkeypatch, client):
     }])
     monkeypatch.setattr(dashboard.manager, "is_running", lambda: True)
     monkeypatch.setattr(dashboard.manager, "active_model_names", lambda: ["modelo"])
-    monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "sk-benchmark")
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-benchmark")
 
     response = client.post("/api/benchmarks", json={
         "targets": [{"model": "modelo", "max_concurrency": 3}],
@@ -563,7 +559,7 @@ def test_model_cards_offer_accessible_curl_and_python_examples():
     assert ".model-help:focus-within .model-help-popover" in stylesheet
 
 
-def test_remote_latency_probe_works_without_gateway_auth(monkeypatch, client):
+def test_remote_latency_uses_loopback_key_when_public_auth_is_off(monkeypatch, client):
     calls = []
 
     class Response:
@@ -586,13 +582,14 @@ def test_remote_latency_probe_works_without_gateway_auth(monkeypatch, client):
     monkeypatch.setattr(dashboard.manager, "is_running", lambda: True)
     monkeypatch.setattr(dashboard.httpx, "AsyncClient", lambda **_kwargs: Client())
     monkeypatch.setattr(dashboard.manager, "gateway_api_key", lambda: "")
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-loopback")
 
     response = client.post("/api/models/topito/latency")
 
     assert response.status_code == 200
     assert response.json()["latency_ms"] >= 0
     assert len(calls) == 1
-    assert calls[0][1]["headers"] == {}
+    assert calls[0][1]["headers"] == {"Authorization": "Bearer sk-loopback"}
     assert calls[0][1]["json"]["model"] == "topito"
 
 

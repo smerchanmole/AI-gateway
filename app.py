@@ -349,8 +349,7 @@ async def cloudera_token_supervisor() -> None:
 def gateway_auth_headers() -> dict[str, str]:
     """Authenticate trusted control-plane calls when gateway security is enabled."""
 
-    key = manager.gateway_api_key()
-    return {"Authorization": f"Bearer {key}"} if key else {}
+    return {"Authorization": f"Bearer {manager.litellm_api_key()}"}
 
 
 def client_origin_ip(request: Request) -> str:

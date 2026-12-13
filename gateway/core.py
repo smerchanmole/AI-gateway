@@ -29,6 +29,7 @@ from typing import Any
 
 import yaml
 import psutil
+from gateway.proxy_keys import internal_proxy_key
 
 
 def _cgroup_cpu_limit(
@@ -195,10 +196,13 @@ class GatewayManager:
         os.chmod(self.gateway_access_file, 0o600)
 
     def gateway_api_key(self) -> str:
-        """Return the active key only to trusted in-process gateway clients."""
+        """Return the optional public key for authenticated dashboard examples."""
 
         state = self._gateway_access()
         return state["api_key"] if state["enabled"] and state["api_key"] else ""
+
+    def litellm_api_key(self) -> str:
+        return internal_proxy_key(self.runtime_dir, create=True)
 
     def gateway_auth_status(self) -> dict[str, Any]:
         """Expose security state without returning the reusable credential."""
@@ -956,12 +960,10 @@ class GatewayManager:
             settings["custom_provider_map"] = custom_providers
         config["litellm_settings"] = settings
         general_settings = dict(config.get("general_settings") or {})
-        # The dashboard owns inbound authentication. Never trust a master key
-        # pasted into YAML: emit only the private state managed by the switch.
-        if self.gateway_api_key():
-            general_settings["master_key"] = "os.environ/LITELLM_MASTER_KEY"
-        else:
-            general_settings.pop("master_key", None)
+        # The public switch is enforced by the edge. LiteLLM always starts
+        # with a private loopback key, irrespective of the public policy.
+        general_settings["master_key"] = "os.environ/LITELLM_MASTER_KEY"
+        general_settings.pop("dangerously_permit_weak_or_unset_master_key", None)
         general_settings.pop("database_url", None)
         if general_settings:
             config["general_settings"] = general_settings
@@ -1025,9 +1027,8 @@ class GatewayManager:
         env = os.environ.copy()
         from gateway.cloudera import ClouderaCatalog
         env.update(ClouderaCatalog(self.runtime_dir).environment())
-        env.pop("LITELLM_MASTER_KEY", None)
-        if master_key := self.gateway_api_key():
-            env["LITELLM_MASTER_KEY"] = master_key
+        env.pop("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", None)
+        env["LITELLM_MASTER_KEY"] = self.litellm_api_key()
         env.pop("DATABASE_URL", None)
         env["LITELLM_MODE"] = "PRODUCTION"
         # A cold start in an air-gapped Cloudera deployment must not wait for
@@ -1089,9 +1090,9 @@ class GatewayManager:
 
     def _proxy_readiness(self) -> dict[str, Any] | None:
         request = urllib.request.Request(f"http://{self.host}:{self.port}/health/readiness")
-        if key := self.gateway_api_key():
-            request.add_header("Authorization", f"Bearer {key}")
         try:
+            key = internal_proxy_key(self.runtime_dir)
+            request.add_header("Authorization", f"Bearer {key}")
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=1) as response:
                 body = json.load(response)

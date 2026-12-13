@@ -10,6 +10,10 @@
     : supported.has(navigator.language?.slice(0, 2)) ? navigator.language.slice(0, 2) : "es";
 
   const rows = [
+    ["Asesor", "Advisor", "Consulente"],
+    ["Inactivo", "Disabled", "Disattivato"],
+    ["Operativo", "Operational", "Operativo"],
+    ["Gateway sin servicio", "Gateway unavailable", "Gateway non disponibile"],
     ["Controla cuánto varían las respuestas. Prueba 0,1 para extracción o clasificación y 0,8 para lluvia de ideas. Una temperatura baja favorece las opciones más probables; una alta da más peso a alternativas. El valor 0 usa selección voraz cuando el motor lo admite.","Controls how much responses vary. Try 0.1 for extraction or classification and 0.8 for brainstorming. Lower values favor the most likely options and higher values give alternatives more weight. A value of 0 uses greedy decoding where supported.","Controlla la variabilità delle risposte. Prova 0,1 per estrazione o classificazione e 0,8 per generare idee. Valori bassi favoriscono le opzioni più probabili. Con 0 il motore sceglie il candidato migliore, se supportato."],
     ["Limita el conjunto de candidatos por probabilidad acumulada. Con 0,9 se incluyen los tokens más probables hasta alcanzar el 90 %. Con 1,0 este filtro no recorta candidatos.","Limits candidates by cumulative probability. At 0.9 the most likely tokens are included until they reach 90%. At 1.0 this filter keeps all candidates.","Limita i candidati in base alla probabilità cumulata. Con 0,9 include i token più probabili fino al 90%. Con 1,0 questo filtro non esclude candidati."],
     ["Fija un máximo de candidatos por token. Con 10 se elige entre como máximo los 10 más probables; con 40 hay más variedad potencial. Consulta el valor de desactivación de tu motor.","Caps candidates per token. At 10 sampling considers at most the 10 most likely candidates. At 40 there may be more variety. Check your engine’s value for disabling the filter.","Fissa il massimo di candidati per token. Con 10 si scelgono al massimo i 10 più probabili; con 40 è possibile una maggiore varietà. Il valore per disattivarlo dipende dal motore."],

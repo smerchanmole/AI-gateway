@@ -769,7 +769,8 @@ def test_process_environment_removes_implicit_master_key(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://must-not-reach-proxy")
 
     environment = manager._process_environment()
-    assert "LITELLM_MASTER_KEY" not in environment
+    assert environment["LITELLM_MASTER_KEY"] == manager.litellm_api_key()
+    assert environment["LITELLM_MASTER_KEY"] != "must-not-reach-proxy"
     assert "DATABASE_URL" not in environment
     assert environment["LITELLM_MODE"] == "PRODUCTION"
 
@@ -781,10 +782,10 @@ def test_process_environment_removes_explicit_legacy_master_key(tmp_path, monkey
     manager.source_config.write_text(yaml.safe_dump(config), encoding="utf-8")
     monkeypatch.setenv("LITELLM_MASTER_KEY", "explicit-key")
 
-    assert "LITELLM_MASTER_KEY" not in manager._process_environment()
+    assert manager._process_environment()["LITELLM_MASTER_KEY"] != "explicit-key"
 
 
-def test_missing_master_key_is_optional_and_removed_from_active_config(tmp_path, monkeypatch):
+def test_missing_public_key_still_configures_private_master_key(tmp_path, monkeypatch):
     manager = make_manager(tmp_path)
     config = yaml.safe_load(manager.config_text())
     config["general_settings"] = {"master_key": "os.environ/LITELLM_MASTER_KEY"}
@@ -794,7 +795,7 @@ def test_missing_master_key_is_optional_and_removed_from_active_config(tmp_path,
     assert "LITELLM_MASTER_KEY" not in manager.missing_environment_variables()
     manager._write_active_config()
     active = yaml.safe_load(manager.active_config.read_text(encoding="utf-8"))
-    assert "master_key" not in active.get("general_settings", {})
+    assert active["general_settings"]["master_key"] == "os.environ/LITELLM_MASTER_KEY"
 
 
 def test_gateway_api_key_is_private_optional_and_controls_litellm(tmp_path, monkeypatch):
@@ -816,7 +817,9 @@ def test_gateway_api_key_is_private_optional_and_controls_litellm(tmp_path, monk
     manager._write_active_config()
     active = yaml.safe_load(manager.active_config.read_text(encoding="utf-8"))
     assert active["general_settings"]["master_key"] == "os.environ/LITELLM_MASTER_KEY"
-    assert manager._process_environment()["LITELLM_MASTER_KEY"] == generated
+    internal = manager._process_environment()["LITELLM_MASTER_KEY"]
+    assert internal.startswith("sk-ia-internal-") and internal != generated
+    assert (manager.runtime_dir / "litellm-internal.key").stat().st_mode & 0o777 == 0o600
 
     rotated = manager.configure_gateway_auth(True, regenerate=True)
     assert rotated["api_key"] != generated
@@ -828,8 +831,8 @@ def test_gateway_api_key_is_private_optional_and_controls_litellm(tmp_path, monk
     assert manager.gateway_api_key() == ""
     manager._write_active_config()
     active = yaml.safe_load(manager.active_config.read_text(encoding="utf-8"))
-    assert "master_key" not in active.get("general_settings", {})
-    assert "LITELLM_MASTER_KEY" not in manager._process_environment()
+    assert active["general_settings"]["master_key"] == "os.environ/LITELLM_MASTER_KEY"
+    assert manager._process_environment()["LITELLM_MASTER_KEY"] == internal
 
 
 def test_disabled_model_does_not_require_its_provider_api_key(tmp_path, monkeypatch):

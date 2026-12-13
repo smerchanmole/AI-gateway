@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
+from pathlib import Path
 import ssl
 
 from aiohttp import ClientConnectionError, ClientSession, ClientTimeout, TCPConnector, web
 from multidict import CIMultiDict
+from yarl import URL
+
+from gateway.proxy_keys import internal_proxy_key, public_proxy_key
 
 
 HOP_BY_HOP_HEADERS = {
@@ -20,6 +25,25 @@ HOP_BY_HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+INFERENCE_POST_ROUTES = {
+    "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
+    "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/v1/rerank",
+    "/v1/moderations", "/v1/images/generations", "/v1/images/edits",
+    "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech",
+}
+
+
+def inference_route(method: str, path: str) -> bool:
+    """Only public inference operations may receive the internal credential."""
+    if method == "POST":
+        return path in INFERENCE_POST_ROUTES
+    if method not in {"GET", "HEAD"}:
+        return False
+    if path == "/v1/models":
+        return True
+    prefix = "/v1/models/"
+    model_id = path.removeprefix(prefix)
+    return path.startswith(prefix) and model_id not in {"", ".", ".."} and "/" not in model_id and "\\" not in model_id
 
 
 def _client_ip(request: web.Request) -> str:
@@ -98,12 +122,27 @@ async def proxy(request: web.Request) -> web.StreamResponse:
         request.app["dashboard_port"],
         request.app["litellm_port"],
     )
-    target = f"http://127.0.0.1:{port}{request.rel_url}"
+    inference = port == request.app["litellm_port"]
     body = request.content.iter_chunked(64 * 1024) if request.can_read_body else None
-    headers = forwarded_headers(
-        request,
-        forward_authorization=port != request.app["litellm_port"],
-    )
+    headers = forwarded_headers(request, forward_authorization=not inference)
+    if inference:
+        if not inference_route(request.method, request.path):
+            raise web.HTTPNotFound()
+        try:
+            public_key = public_proxy_key(request.app["runtime"])
+            scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+            if public_key and (scheme.lower() != "bearer" or
+                               not hmac.compare_digest(supplied.encode(), public_key.encode())):
+                raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
+            headers["Authorization"] = f"Bearer {internal_proxy_key(request.app['runtime'])}"
+        except (OSError, ValueError) as exc:
+            raise web.HTTPServiceUnavailable(text="Autenticación interna no disponible") from exc
+        for name in set(headers):
+            if name.lower().startswith("x-litellm-") or name.lower() in {"api-key", "x-api-key"}:
+                headers.popall(name, None)
+        target = URL.build(scheme="http", host="127.0.0.1", port=port, path=request.path).with_query(request.query)
+    else:
+        target = f"http://127.0.0.1:{port}{request.rel_url}"
     try:
         upstream = await session.request(
             request.method,
@@ -141,10 +180,11 @@ async def client_context(app: web.Application):
         yield
 
 
-def build_app(dashboard_port: int, litellm_port: int) -> web.Application:
+def build_app(dashboard_port: int, litellm_port: int, runtime: Path | None = None) -> web.Application:
     app = web.Application(client_max_size=100 * 1024**2)
     app["dashboard_port"] = dashboard_port
     app["litellm_port"] = litellm_port
+    app["runtime"] = runtime if runtime is not None else Path.cwd() / "runtime"
     app.cleanup_ctx.append(client_context)
     app.router.add_route("*", "/{path:.*}", proxy)
     return app

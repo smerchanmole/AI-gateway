@@ -486,7 +486,7 @@ Inbound authentication is disabled by default for backward compatibility. The co
 3. Every `/v1/*` request must then include `Authorization: Bearer <key>`.
 4. Regenerating immediately invalidates the previous key. Enabling, disabling, or rotating authentication restarts LiteLLM automatically when it is running.
 
-Security changes are blocked while a load test is running so its workers cannot be invalidated halfway through a campaign. The credential is stored only in `runtime/gateway-access.json` with owner-only permissions. It is excluded from Git and never written to `config.yaml` or request logs. The non-cacheable, session-protected admin status endpoint returns it so each model card can contain a directly executable example; public `/v1/*` responses never disclose it. Manual tests, parameter validation, the advisor, periodic health probes, and load tests all inject the active key internally.
+Security changes are blocked while a load test is running. The optional public credential is stored in `runtime/gateway-access.json` with owner-only permissions. The private key used by the edge and the dashboard to reach the loopback LiteLLM process is separate, in `runtime/litellm-internal.key`, and remains active even when the public switch is off. Neither secret is written to Git or model YAML. The session-protected status endpoint provides only the optional public key for client examples. The edge forwards the private key only to supported inference and model-listing routes; LiteLLM administrative routes are not published.
 
 When authentication is enabled, model cards automatically add the complete required header to their cURL and Python examples. The following environment-variable form remains useful outside the dashboard:
 

@@ -1,5 +1,9 @@
 /* French UI catalog; generated from the canonical Spanish keys in i18n.js. */
 window.IAGatewayFrench = Object.freeze({
+  "Asesor": "Conseiller",
+  "Inactivo": "Désactivé",
+  "Operativo": "Opérationnel",
+  "Gateway sin servicio": "Passerelle indisponible",
   "Controla cuánto varían las respuestas. Prueba 0,1 para extracción o clasificación y 0,8 para lluvia de ideas. Una temperatura baja favorece las opciones más probables; una alta da más peso a alternativas. El valor 0 usa selección voraz cuando el motor lo admite.": "Contrôle la variation des réponses. Essayez 0,1 pour l’extraction ou le classement et 0,8 pour trouver des idées. Une valeur basse favorise les choix probables. À 0, le moteur choisit le meilleur candidat s’il le permet.",
   "Limita el conjunto de candidatos por probabilidad acumulada. Con 0,9 se incluyen los tokens más probables hasta alcanzar el 90 %. Con 1,0 este filtro no recorta candidatos.": "Limite les candidats selon leur probabilité cumulée. À 0,9, les jetons les plus probables sont retenus jusqu’à 90 %. À 1,0, ce filtre ne retire aucun candidat.",
   "Fija un máximo de candidatos por token. Con 10 se elige entre como máximo los 10 más probables; con 40 hay más variedad potencial. Consulta el valor de desactivación de tu motor.": "Fixe un maximum de candidats par jeton. Avec 10, le choix se limite aux 10 plus probables. Avec 40, la variété peut augmenter. La valeur de désactivation dépend du moteur.",

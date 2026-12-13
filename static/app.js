@@ -865,23 +865,36 @@ function modelCard(model, index) {
     </article>`;
 }
 
-function inventoryState(level, label) {
-  return `<span class="inventory-state"><i class="metric-dot ${level}" aria-hidden="true"></i>${label}</span>`;
+function inventoryState(level, label, detail = "") {
+  return `<span class="inventory-state ${level}"><i class="metric-dot ${level}" aria-hidden="true"></i>${label}</span>${detail ? `<small class="inventory-state-note">${detail}</small>` : ""}`;
+}
+
+function inventoryProvider(model) {
+  if (model.source === "cloudera") return {kind: "cloudera", label: model.cloudera_kind === "workbench"
+    ? "Cloudera Workbench" : model.cloudera_kind === "workbench_app" ? "Workbench App" : "Cloudera AI Inference"};
+  if (model.source === "ollama") return {kind: "ollama", label: "Ollama"};
+  const provider = String(model.provider_model || "").split("/")[0];
+  return {kind: "remote", label: ({openai: "OpenAI compatible", anthropic: "Anthropic", gemini: "Gemini"})[provider] || provider || "Remoto"};
+}
+
+function inventoryEndpoint(value) {
+  try { return new URL(value).host; } catch { return value || "API por defecto"; }
 }
 
 function modelTable() {
-  return `<table class="inventory-table"><thead><tr><th>Estado</th><th>Modelo</th><th>Proveedor</th><th>Info</th><th>Tipo</th><th>Endpoint</th><th>Recursos</th><th>Asesor</th><th>Acción</th></tr></thead><tbody>${models.map((model, index) => `
-    <tr>
-      <td data-inventory-state="${escapeHtml(model.name)}">${model.enabled ? inventoryState("warning", "Activo · pendiente") : inventoryState("unknown", "Inactivo")}</td>
-      <th scope="row">${escapeHtml(model.name)}</th>
-      <td><code>${escapeHtml(model.provider_model)}</code></td>
-      <td><button class="model-help-trigger" type="button" data-inventory-help="${index}" aria-haspopup="dialog" aria-label="Ejemplos de uso">?</button></td>
-      <td>${model.mode === "embedding" ? "VECTOR" : "CHAT"}</td>
-      <td><span class="inventory-endpoint" title="${escapeHtml(model.api_base || "")}">${escapeHtml(model.api_base || "API por defecto")}</span></td>
-      <td><div class="model-resources" data-resource-name="${escapeHtml(model.name)}">Calculando recursos…</div></td>
-      <td><button type="button" class="secondary" data-advisor-target="${escapeHtml(model.name)}">Hablar con el asesor</button></td>
-      <td><button type="button" class="${model.enabled ? "danger" : "enable"}" data-model="${escapeHtml(model.name)}" data-enabled="${!model.enabled}">${model.enabled ? "Desactivar" : "Activar"}</button></td>
-    </tr>`).join("")}</tbody></table>`;
+  return `<table class="inventory-table model-list-table"><thead><tr><th>Estado</th><th>Modelo</th><th>Proveedor</th><th>Info</th><th>Endpoint</th><th>Recursos</th><th>Asesor</th><th>Acción</th></tr></thead><tbody>${models.map((model, index) => {
+    const provider = inventoryProvider(model);
+    return `<tr data-row-level="${model.enabled ? "warning" : "unknown"}">
+      <td data-inventory-state="${escapeHtml(model.name)}">${model.enabled ? inventoryState("warning", "Activo", "Pendiente") : inventoryState("unknown", "Inactivo")}</td>
+      <th class="model-list-name" scope="row"><strong>${escapeHtml(model.name)}</strong><span class="model-list-type">${model.mode === "embedding" ? "VECTOR" : "CHAT"}</span></th>
+      <td class="model-list-provider"><span class="provider-tag ${provider.kind}">${escapeHtml(provider.label)}</span><code title="${escapeHtml(model.provider_model)}">${escapeHtml(model.provider_model)}</code></td>
+      <td class="model-list-info"><button class="model-help-trigger model-row-help" type="button" data-inventory-help="${index}" aria-haspopup="dialog" aria-label="Ejemplos de uso">?</button></td>
+      <td><span class="inventory-endpoint" title="${escapeHtml(model.api_base || "")}">${escapeHtml(inventoryEndpoint(model.api_base))}</span></td>
+      <td><details class="model-list-resources"><summary data-inventory-probe="${escapeHtml(model.name)}">Pendiente</summary><div class="model-resources" data-resource-name="${escapeHtml(model.name)}">Calculando recursos…</div></details></td>
+      <td><button type="button" class="secondary model-list-advisor" data-advisor-target="${escapeHtml(model.name)}">Asesor</button></td>
+      <td><button type="button" class="model-list-toggle ${model.enabled ? "danger" : "enable"}" data-model="${escapeHtml(model.name)}" data-enabled="${!model.enabled}">${model.enabled ? "Desactivar" : "Activar"}</button></td>
+    </tr>`;
+  }).join("")}</tbody></table>`;
 }
 
 function renderModelInventory() {
@@ -899,6 +912,8 @@ function renderModelInventory() {
       const content = example.content.querySelector("aside");
       content.querySelector("strong").remove();
       $("#inventory-help-title").textContent = model.name;
+      $("#inventory-help-provider").textContent = model.provider_model;
+      $("#inventory-help-endpoint").textContent = model.api_base || "";
       $("#inventory-help-content").replaceChildren(...content.childNodes);
       $("#inventory-help").showModal();
     };
@@ -1009,11 +1024,18 @@ async function loadModelResources() {
     const name = cell.dataset.inventoryState;
     const model = models.find((item) => item.name === name);
     if (!model?.enabled) return;
-    const status = checks[name]?.status;
-    cell.innerHTML = !gatewayRunning ? inventoryState("warning", "Activo · gateway sin servicio")
-      : status === "healthy" ? inventoryState("healthy", "Activo · operativo")
-      : status === "error" ? inventoryState("danger", "Activo · error")
-      : inventoryState("warning", "Activo · pendiente");
+    const check = checks[name];
+    const status = check?.status;
+    const [level, detail] = !gatewayRunning ? ["warning", "Gateway sin servicio"]
+      : status === "healthy" ? ["healthy", "Operativo"]
+      : status === "error" ? ["danger", "Error"]
+      : ["warning", "Pendiente"];
+    const row = cell.closest("tr");
+    row.dataset.rowLevel = level;
+    cell.innerHTML = inventoryState(level, "Activo", detail);
+    const probe = row.querySelector("[data-inventory-probe]");
+    probe.textContent = gatewayRunning && status === "healthy" && check.latency_ms != null
+      ? `${check.latency_ms} ms` : detail;
   });
   for (const item of resources) {
     const target = [...document.querySelectorAll(".model-resources")]
