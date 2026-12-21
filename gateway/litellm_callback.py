@@ -366,6 +366,13 @@ class DashboardLogger(CustomLogger):
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         """Normalize and persist a successful response without blocking the client."""
 
+        # Older LiteLLM paths may hand callbacks the final delta separately
+        # from the assembled completion (including reasoning and usage).
+        for key in ("async_complete_streaming_response", "complete_streaming_response"):
+            assembled = kwargs.get(key)
+            if assembled is not None:
+                response_obj = assembled
+                break
         insert_log(_log_path(start_time), _model(kwargs), "success",
                    _duration_ms(start_time, end_time), {"messages": kwargs.get("messages"), "input": kwargs.get("input")},
                    response_obj, **_details(kwargs, start_time, end_time))

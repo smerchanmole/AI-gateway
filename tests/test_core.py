@@ -31,6 +31,39 @@ def make_manager(tmp_path: Path) -> GatewayManager:
     return GatewayManager(tmp_path)
 
 
+def test_duplicate_model_preserves_provider_options_and_fallback(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.add_model({
+        "model_name": "primary",
+        "litellm_params": {"model": "openai/local", "api_key": "os.environ/LOCAL_KEY",
+                           "extra_body": {"top_k": 20}},
+        "model_info": {"id": "deployment", "dashboard_reasoning_mode": "disabled"},
+    }, fallback_model="dos", restart=False)
+
+    assert manager.duplicate_model("primary")["model_name"] == "primary_copia"
+    assert manager.duplicate_model("primary")["model_name"] == "primary_copia_2"
+    config = yaml.safe_load(manager.config_text())
+    primary, copied, second = config["model_list"][-3:]
+    assert primary["model_info"]["id"] == "deployment"
+    assert copied["model_info"] == second["model_info"] == {"dashboard_reasoning_mode": "disabled"}
+    assert copied["litellm_params"] == second["litellm_params"] == primary["litellm_params"]
+    assert {"primary_copia": ["dos"]} in config["router_settings"]["fallbacks"]
+
+
+def test_legacy_magnitude_reasoning_is_normalized_at_startup(tmp_path):
+    manager = make_manager(tmp_path)
+    manager.add_model({
+        "model_name": "magnitude",
+        "litellm_params": {"model": "openai/local", "api_base": "http://127.0.0.1:10100/inference/v1"},
+        "model_info": {"dashboard_reasoning_mode": "disabled"},
+    }, restart=False)
+    manager._write_active_config()
+    config = yaml.safe_load(manager.active_config.read_text())
+    params = config["model_list"][-1]["litellm_params"]
+    assert params["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in yaml.safe_load(manager.config_text())["model_list"][-1]["litellm_params"]
+
+
 def test_cloudera_ports_use_environment_with_local_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("IA_GATEWAY_LITELLM_PORT", raising=False)
     assert GatewayManager(tmp_path).port == 14000

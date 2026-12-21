@@ -516,6 +516,37 @@ class GatewayManager:
             content = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
             return self.update_config(content, restart=restart)
 
+    def duplicate_model(self, name: str, *, restart: bool = False) -> dict[str, Any]:
+        """Clone the complete deployment configuration without inheriting runtime state."""
+        from copy import deepcopy
+
+        with self._config_lock:
+            config = self._source()
+            entries = config["model_list"]
+            names = {item["model_name"] for item in entries}
+            original = next((item for item in entries if item["model_name"] == name), None)
+            if original is None:
+                raise KeyError(name)
+            alias = f"{name}_copia"
+            index = 2
+            while alias in names:
+                alias = f"{name}_copia_{index}"
+                index += 1
+            entry = deepcopy(original)
+            entry["model_name"] = alias
+            info = entry.get("model_info") or {}
+            for key in ("id", "dashboard_validation_fingerprint", "dashboard_validated_at"):
+                info.pop(key, None)
+            entries.append(entry)
+            fallbacks = (config.get("router_settings") or {}).get("fallbacks") or []
+            if isinstance(fallbacks, list):
+                for fallback in fallbacks:
+                    if isinstance(fallback, dict) and name in fallback:
+                        fallbacks.append({alias: deepcopy(fallback[name])})
+                        break
+            content = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+            return {**self.update_config(content, restart=restart), "model_name": alias}
+
     @staticmethod
     def _set_fallback(config: dict[str, Any], source: str, target: str) -> None:
         """Replace one alias fallback without changing other models."""
@@ -551,6 +582,7 @@ class GatewayManager:
                 models[index] = {"model_name": new_name, "litellm_params": new_params}
             else:
                 managed = {"model", "api_base", "api_key", "reasoning_effort", "keep_alive", "timeout",
+                           "allowed_openai_params", "top_k", "min_p", "repeat_penalty",
                            "drop_params", "encoding_format"}
                 models[index] = {**models[index], "model_name": new_name,
                                  "litellm_params": {**{k: v for k, v in old_params.items() if k not in managed}, **new_params}}
@@ -559,7 +591,7 @@ class GatewayManager:
                 new_info = dict(entry.get("model_info") or {})
                 managed_info = {
                     "dashboard_backend_profile", "dashboard_compatibility_profile",
-                    "dashboard_reasoning_mode", "dashboard_preserve_thinking",
+                    "dashboard_reasoning_mode", "dashboard_reasoning_effort", "dashboard_preserve_thinking",
                     "dashboard_parameter_policy", "dashboard_extra_parameters",
                     "dashboard_validated_at", "dashboard_validation_fingerprint",
                     "dashboard_context_window", "max_input_tokens", "max_output_tokens",
@@ -703,15 +735,16 @@ class GatewayManager:
                 "default_max_tokens": params.get("max_tokens", ""),
                 "temperature": params.get("temperature", ""),
                 "top_p": params.get("top_p", ""),
-                "top_k": (params.get("extra_body") or {}).get("top_k", ""),
-                "min_p": (params.get("extra_body") or {}).get("min_p", ""),
-                "repetition_penalty": (params.get("extra_body") or {}).get("repetition_penalty", ""),
+                "top_k": params.get("top_k", (params.get("extra_body") or {}).get("top_k", "")),
+                "min_p": params.get("min_p", (params.get("extra_body") or {}).get("min_p", "")),
+                "repetition_penalty": params.get("repeat_penalty", (params.get("extra_body") or {}).get("repetition_penalty", "")),
                 "frequency_penalty": params.get("frequency_penalty", ""),
                 "presence_penalty": params.get("presence_penalty", ""),
                 "seed": params.get("seed", ""),
                 "stop": params.get("stop", []),
                 "reasoning_mode": str(model_info.get("dashboard_reasoning_mode") or "auto"),
-                "reasoning_effort": params.get("reasoning_effort", ""),
+                "reasoning_effort": model_info.get("dashboard_reasoning_effort",
+                    "" if model_info.get("dashboard_reasoning_mode") == "disabled" else params.get("reasoning_effort", "")),
                 "preserve_thinking": bool(model_info.get("dashboard_preserve_thinking", False)),
                 "num_retries": params.get("num_retries", ""),
                 "max_parallel_requests": params.get("max_parallel_requests", ""),
@@ -870,6 +903,8 @@ class GatewayManager:
         provider_api_key_env: dict[str, str] = {}
         model_parameters: dict[str, dict[str, Any]] = {}
         has_workbench_models = False
+        from gateway.model_parameters import apply_reasoning, backend_profile
+
         for item in config["model_list"]:
             params = item.get("litellm_params") or {}
             provider_model = str(params.get("model") or "")
@@ -895,6 +930,23 @@ class GatewayManager:
             )
             if tls_verify is not None:
                 params["ssl_verify"] = tls_verify
+            kind = str(model_info.get("dashboard_cloudera_kind") or "")
+            profile = backend_profile(str(model_info.get("dashboard_backend_profile") or "auto"),
+                                      provider_model, str(params.get("api_base") or ""),
+                                      engine=str(model_info.get("dashboard_serving_engine") or ""), kind=kind)
+            if profile == "ollama" and isinstance(params.get("extra_body"), dict):
+                body = params["extra_body"]
+                for old, native in (("top_k", "top_k"), ("min_p", "min_p"),
+                                    ("repetition_penalty", "repeat_penalty")):
+                    if old in body:
+                        params.setdefault(native, body.pop(old))
+                if not body:
+                    params.pop("extra_body")
+            mode = str(model_info.get("dashboard_reasoning_mode") or "auto")
+            if mode != "auto" or model_info.get("dashboard_reasoning_effort"):
+                apply_reasoning(params, profile, mode, str(model_info.get("dashboard_reasoning_effort")
+                                or (params.get("reasoning_effort") if mode != "disabled" else "") or ""),
+                                workbench_app=kind == "workbench_app")
             apply_embedding_defaults(public_name, params, model_info)
             configured = {
                 key: value for key, value in params.items()

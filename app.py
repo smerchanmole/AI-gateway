@@ -245,7 +245,7 @@ from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from decimal import Decimal
 from pydantic import BaseModel, Field
@@ -260,6 +260,7 @@ from gateway.log_store import available_days, log_kpis, log_kpis_for_day, parse_
 from gateway import monetization
 from gateway.auth import AuthStore, AuthenticationError, LoginRateLimited
 from gateway.benchmark import BenchmarkRunner
+from gateway.model_parameters import apply_reasoning, backend_profile
 from gateway.health_monitor import ModelHealthMonitor
 from gateway.tls import ensure_self_signed_certificate
 
@@ -737,7 +738,7 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
         raise RuntimeError("La variable API key debe tener formato MAYUSCULAS_CON_GUIONES_BAJOS")
     backend = model.backend_profile.strip().lower() or "auto"
     compatibility = model.compatibility_profile.strip().lower() or "auto"
-    allowed_backends = {"auto", "openai", "vllm", "nim", "triton", "ollama", "workbench"}
+    allowed_backends = {"auto", "openai", "magnitude", "vllm", "nim", "triton", "ollama", "workbench"}
     allowed_compatibility = {"auto", "cloudera_1_5_5_sp3", "current"}
     if backend not in allowed_backends:
         raise RuntimeError("Perfil de backend no reconocido")
@@ -763,11 +764,9 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
     if len(json.dumps(model.extra_parameters, ensure_ascii=False, default=str).encode("utf-8")) > 32_768:
         raise RuntimeError("Los parámetros extra no pueden superar 32 KB")
 
-    effective_backend = backend
-    if effective_backend == "auto":
-        effective_backend = ("workbench" if model.cloudera_kind == "workbench" else
-                             model.serving_engine.strip().lower() or
-                             ("ollama" if provider_model.startswith("ollama/") else "openai"))
+    effective_backend = backend_profile(backend, provider_model, model.api_base.strip(),
+                                        engine=model.serving_engine.strip().lower(),
+                                        kind=model.cloudera_kind)
     # Workbench Apps expose an OpenAI-compatible endpoint, but the application
     # may still be backed by vLLM and accept its chat-template extensions.  In
     # particular, qwen3.8stream-como-app disables Qwen thinking through the
@@ -837,7 +836,6 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
     if model.seed is not None: params["seed"] = model.seed
     cleaned_stop = [value.strip() for value in model.stop if value.strip()]
     if cleaned_stop: params["stop"] = cleaned_stop
-    if model.reasoning_effort: params["reasoning_effort"] = model.reasoning_effort
     if model.num_retries is not None: params["num_retries"] = model.num_retries
     if model.max_parallel_requests is not None: params["max_parallel_requests"] = model.max_parallel_requests
     if model.keep_alive.strip():
@@ -847,32 +845,35 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
         params["keep_alive"] = int(keep_alive) if re.fullmatch(r"-?\d+", keep_alive) else keep_alive
     if model.timeout is not None: params["timeout"] = model.timeout
 
-    if (effective_backend not in {"vllm", "nim", "workbench", "ollama"}
+    if effective_backend == "magnitude" and any(
+        value is not None for value in (model.min_p, model.repetition_penalty)
+    ):
+        raise RuntimeError("Magnitude documenta Top K, pero no Min P ni repetition penalty en esta API")
+    if (effective_backend not in {"vllm", "nim", "workbench", "ollama", "magnitude"}
             and any(value is not None for value in
                     (model.top_k, model.min_p, model.repetition_penalty))):
         raise RuntimeError("Top K, Min P y repetition penalty requieren un backend vLLM, NIM, Ollama o Workbench")
     extra_body: dict[str, object] = {}
-    if effective_backend in {"vllm", "nim", "workbench", "ollama"}:
+    if effective_backend in {"vllm", "nim", "workbench", "ollama", "magnitude"}:
         for key, value in {
             "top_k": model.top_k, "min_p": model.min_p,
             "repetition_penalty": model.repetition_penalty,
         }.items():
             if value is not None:
-                extra_body[key] = value
-    if model.reasoning_mode != "auto":
-        thinking = model.reasoning_mode == "enabled"
-        if effective_backend == "workbench":
-            extra_body["enable_thinking"] = thinking
-            if model.preserve_thinking:
-                extra_body["preserve_thinking"] = True
-        elif effective_backend in {"vllm", "nim"} or workbench_app:
-            extra_body["chat_template_kwargs"] = {"enable_thinking": thinking}
+                if effective_backend == "ollama":
+                    params["repeat_penalty" if key == "repetition_penalty" else key] = value
+                else:
+                    extra_body[key] = value
+    if effective_backend == "workbench" and model.preserve_thinking:
+        extra_body["preserve_thinking"] = True
     if (effective_backend == "workbench" and "embed" in model.task.lower()
             and model.embedding_input_type in {"query", "passage"}):
         extra_body["input_type"] = model.embedding_input_type
         extra_body["normalize"] = True
     if extra_body:
         params["extra_body"] = extra_body
+    apply_reasoning(params, effective_backend, model.reasoning_mode, model.reasoning_effort,
+                    workbench_app=workbench_app)
 
     entry: dict[str, object] = {"model_name": name, "litellm_params": params}
     model_info: dict[str, object] = {}
@@ -882,6 +883,8 @@ def _model_entry(model: ModelCreate) -> dict[str, object]:
         model_info["dashboard_compatibility_profile"] = compatibility
     if model.reasoning_mode != "auto":
         model_info["dashboard_reasoning_mode"] = model.reasoning_mode
+    if model.reasoning_effort:
+        model_info["dashboard_reasoning_effort"] = model.reasoning_effort
     if model.preserve_thinking:
         model_info["dashboard_preserve_thinking"] = True
     model_info["dashboard_parameter_policy"] = model.parameter_policy
@@ -1534,6 +1537,17 @@ def edit_model(name: str, model: ModelCreate):
         raise HTTPException(422, str(exc)) from exc
 
 
+@app.post("/api/config/models/{name}/duplicate")
+def duplicate_config_model(name: str, restart: bool = False):
+    """Create a new alias for the same deployment, optionally applying it now."""
+    try:
+        return manager.duplicate_model(name, restart=restart)
+    except KeyError as exc:
+        raise HTTPException(404, f"Modelo no encontrado: {name}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.delete("/api/config/models/{name}")
 def remove_model(name: str, restart: bool = Query(True)):
     """Delete an alias and clear fallbacks, state, and guardrail references."""
@@ -1594,7 +1608,7 @@ def set_model_state(name: str, state: ModelState):
 
 
 @app.post("/api/models/{name}/test")
-async def test_model(name: str, test: TestCall, request: Request):
+async def test_model(name: str, test: TestCall, request: Request, stream: bool = False):
     """Run an end-to-end test through the same gateway path used in production."""
     prompt = test.prompt.strip()
     if not prompt:
@@ -1623,16 +1637,44 @@ async def test_model(name: str, test: TestCall, request: Request):
         if model["mode"] == "embedding"
         else {"model": name, "messages": [{"role": "user", "content": prompt}]}
     )
+    internal_headers = gateway_auth_headers()
+    if origin_ip := client_origin_ip(request):
+        internal_headers["X-IA-Gateway-Client-IP"] = origin_ip
+    upstream = f"http://{manager.host}:{manager.port}/v1/{endpoint}"
+    if stream and model["mode"] == "chat" and not model["provider_model"].startswith("cloudera_workbench/"):
+        payload.update(stream=True, stream_options={"include_usage": True})
+
+        async def relay():
+            """Keep the upstream context open until completion or browser cancellation."""
+            def event(body):
+                return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+            try:
+                async with httpx.AsyncClient(timeout=120) as client:
+                    async with client.stream("POST", upstream, json=payload, headers=internal_headers) as response:
+                        if response.is_error or "text/event-stream" not in response.headers.get("content-type", ""):
+                            await response.aread()
+                            try:
+                                body = response.json()
+                            except ValueError:
+                                body = {"text": response.text}
+                            if response.is_error:
+                                yield event({"error": body.get("error", body) if isinstance(body, dict) else body,
+                                             "status": response.status_code})
+                            else:
+                                yield event({"mode": "chat", "result": body})
+                                yield "data: [DONE]\n\n"
+                            return
+                        async for chunk in response.aiter_bytes():
+                            yield chunk
+            except httpx.RequestError as exc:
+                yield "\n\n" + event({"error": f"No se pudo completar la conexión con LiteLLM: {exc}"})
+
+        return StreamingResponse(relay(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
     try:
         async with httpx.AsyncClient(timeout=120) as client:
-            internal_headers = gateway_auth_headers()
-            if origin_ip := client_origin_ip(request):
-                internal_headers["X-IA-Gateway-Client-IP"] = origin_ip
-            response = await client.post(
-                f"http://{manager.host}:{manager.port}/v1/{endpoint}",
-                json=payload,
-                headers=internal_headers,
-            )
+            response = await client.post(upstream, json=payload, headers=internal_headers)
     except RuntimeError as exc:
         raise HTTPException(500, str(exc)) from exc
     except httpx.RequestError as exc:

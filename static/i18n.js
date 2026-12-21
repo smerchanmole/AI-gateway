@@ -538,7 +538,20 @@
     ["Mostrar", "Show", "Mostra", "Afficher"], ["Ocultar", "Hide", "Nascondi", "Masquer"], ["Copiar", "Copy", "Copia", "Copier"],
     ["He guardado la clave", "I have saved the key", "Ho salvato la chiave", "J’ai enregistré la clé"],
     ["API key copiada. Guárdala en un gestor de secretos.", "API key copied. Store it in a secrets manager.", "API key copiata. Conservala in un gestore di segreti.", "Clé API copiée. Stockez-la dans un gestionnaire de secrets."],
-    ["Selecciona y copia manualmente la clave.", "Select and copy the key manually.", "Seleziona e copia manualmente la chiave.", "Sélectionnez et copiez manuellement la clé."]
+    ["Selecciona y copia manualmente la clave.", "Select and copy the key manually.", "Seleziona e copia manualmente la chiave.", "Sélectionnez et copiez manuellement la clé."],
+    ["Duplicar", "Duplicate", "Duplica", "Dupliquer"],
+    ["Copia creada.", "Copy created.", "Copia creata.", "Copie créée."],
+    ["Cancelar prueba", "Cancel test", "Annulla test", "Annuler le test"],
+    ["Esperando al modelo…", "Waiting for the model…", "In attesa del modello…", "En attente du modèle…"],
+    ["Recibiendo respuesta…", "Receiving response…", "Ricezione della risposta…", "Réception de la réponse…"],
+    ["Prueba completada.", "Test complete.", "Test completato.", "Test terminé."],
+    ["Prueba cancelada.", "Test cancelled.", "Test annullato.", "Test annulé."],
+    ["Prueba interrumpida.", "Test interrupted.", "Test interrotto.", "Test interrompu."],
+    ["La conexión terminó antes de completar la respuesta.", "The connection closed before the response completed.", "La connessione si è chiusa prima del completamento della risposta.", "La connexion a été fermée avant la fin de la réponse."],
+    ["Respuesta recibida sin streaming.", "Response received without streaming.", "Risposta ricevuta senza streaming.", "Réponse reçue sans streaming."],
+    ["Respuesta final", "Final answer", "Risposta finale", "Réponse finale"],
+    ["Respuesta original", "Raw response", "Risposta originale", "Réponse brute"],
+    ["Magnitude admite Top K y controla el razonamiento con reasoning_effort, según el modelo.", "Magnitude supports Top K and uses reasoning_effort where the model supports it.", "Magnitude supporta Top K e usa reasoning_effort per i modelli compatibili.", "Magnitude prend en charge Top K et utilise reasoning_effort pour les modèles compatibles."]
   ];
 
   const dictionaries = {es: new Map(), en: new Map(), fr: new Map(), it: new Map()};
@@ -687,6 +700,7 @@
   const attributes = ["placeholder", "aria-label", "title", "alt"];
 
   function translateTextNode(node) {
+    if (node.parentElement?.closest('[translate="no"]')) return;
     let state = textState.get(node);
     if (!state || node.data !== state.rendered) state = {source: node.data, rendered: node.data};
     const rendered = preserveWhitespace(state.source);

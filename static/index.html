@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IA Gateway</title><link rel="stylesheet" href="/static/style.css?v=inventory-2"></head>
+<title>IA Gateway</title><link rel="stylesheet" href="/static/style.css?v=model-stream-1"></head>
 <body>
 <section id="login-screen" class="auth-screen" aria-labelledby="login-title">
   <form id="login-form" class="auth-card">
@@ -33,7 +33,14 @@
   <!-- MODELS: inventory, resources, and a live request through the gateway. -->
   <div id="view-models" class="page-view">
     <section><div class="section-title"><div><h2>Modelos</h2><p>Inventario y estado operativo</p></div><div class="inventory-toolbar"><span id="model-count"></span><label>Vista <select id="models-layout"><option value="cards">Fichas</option><option value="table">Tabla</option></select></label></div></div><div id="models" class="model-grid"><p class="empty">Cargando modelos…</p></div></section>
-    <section class="test-section"><div class="section-title"><div><h2>Prueba rápida</h2><p>Envía una llamada sencilla a cualquiera de los modelos activos</p></div></div><div class="test-panel"><nav id="test-tabs" class="tabs test-tabs"></nav><textarea id="test-prompt" rows="4" placeholder="Escribe aquí el mensaje de prueba…"></textarea><div class="test-actions"><div class="test-hint"><span id="test-mode" class="mode-badge"></span><span id="test-help"></span></div><button id="test-button" class="primary">Enviar prueba</button></div><div id="test-result" class="test-result" hidden><div class="result-head"><span>Resultado</span><span id="test-time"></span></div><pre></pre></div></div></section>
+    <section class="test-section"><div class="section-title"><div><h2>Prueba rápida</h2><p>Envía una llamada sencilla a cualquiera de los modelos activos</p></div></div><div class="test-panel"><nav id="test-tabs" class="tabs test-tabs"></nav><textarea id="test-prompt" rows="4" placeholder="Escribe aquí el mensaje de prueba…"></textarea><div class="test-actions"><div class="test-hint"><span id="test-mode" class="mode-badge"></span><span id="test-help"></span></div><button id="test-cancel" class="secondary" type="button" hidden>Cancelar prueba</button><button id="test-button" class="primary">Enviar prueba</button></div>
+      <div id="test-result" class="test-result" hidden>
+        <div class="result-head"><span>Resultado</span><strong id="test-result-model" translate="no"></strong><span id="test-time"></span></div>
+        <div id="test-reasoning" class="test-reasoning" hidden><h3>Razonamiento</h3><pre translate="no"></pre></div>
+        <div class="test-answer"><h3>Respuesta final</h3><pre translate="no"></pre></div>
+        <div class="test-stream-footer"><span id="test-progress" role="status"></span><strong id="test-rate" translate="no" hidden></strong></div>
+      </div>
+    </div></section>
   </div>
 
   <!-- CONFIGURATION: guided CRUD, guardrail, Cloudera, and advanced YAML. -->
@@ -44,7 +51,7 @@
         <div class="field-grid">
           <label>Alias<input id="config-name" required placeholder="qwen-local"></label><label>Modelo LiteLLM<input id="config-model" required placeholder="ollama/qwen3.5:9b"></label>
           <label class="wide">API base <span>(opcional)</span><input id="config-api-base" placeholder="http://localhost:11434"></label><label>Variable API key <span>(nunca el secreto)</span><input id="config-api-key" placeholder="OPENAI_API_KEY"></label>
-          <label>Backend<select id="config-backend"><option value="auto">Detectar automáticamente</option><option value="openai">OpenAI estándar</option><option value="vllm">vLLM</option><option value="nim">NVIDIA NIM</option><option value="triton">Triton OIP</option><option value="ollama">Ollama</option><option value="workbench">Cloudera Workbench</option></select></label>
+          <label>Backend<select id="config-backend"><option value="auto">Detectar automáticamente</option><option value="openai">OpenAI estándar</option><option value="magnitude">Magnitude</option><option value="vllm">vLLM</option><option value="nim">NVIDIA NIM</option><option value="triton">Triton OIP</option><option value="ollama">Ollama</option><option value="workbench">Cloudera Workbench</option></select></label>
           <label>Compatibilidad<select id="config-compatibility"><option value="auto">Automática</option><option value="cloudera_1_5_5_sp3">Cloudera AI 1.5.5 SP3</option><option value="current">Versiones actuales</option></select></label>
           <label class="preset-field">Perfil de uso<select id="config-use-case"><option value="balanced">Equilibrado</option><option value="deterministic">Determinista / extracción</option><option value="creative">Creativo</option><option value="reasoning">Razonamiento complejo</option><option value="rag">RAG / respuestas fundamentadas</option><option value="throughput">Alto rendimiento</option></select><button id="apply-model-preset" class="secondary" type="button">Aplicar perfil</button></label>
           <label>Si falla, usar<select id="config-fallback"><option value="">Sin fallback</option></select></label>
@@ -229,4 +236,4 @@
   <dialog id="password-dialog"><form id="password-form"><p class="eyebrow">CUENTA ADMIN</p><h3>Cambiar contraseña</h3><p id="password-help">Usa al menos 12 caracteres, mayúscula, minúscula, número y símbolo.</p><label>Contraseña actual<input id="current-password" type="password" required autocomplete="current-password"></label><label>Nueva contraseña<input id="new-password" type="password" required minlength="12" autocomplete="new-password"></label><label>Repite la nueva contraseña<input id="confirm-password" type="password" required minlength="12" autocomplete="new-password"></label><p id="password-status" class="inline-status" role="alert"></p><div class="dialog-actions"><button id="cancel-password" type="button" class="secondary">Cancelar</button><button type="submit" class="primary">Guardar contraseña</button></div></form></dialog>
   <dialog id="gateway-key-dialog" aria-labelledby="gateway-key-title"><form method="dialog"><p class="eyebrow">CREDENCIAL DEL GATEWAY</p><h3 id="gateway-key-title">Guarda esta API key ahora</h3><p>La clave también aparecerá completa en los ejemplos de llamada del panel administrativo. Sustituye inmediatamente la clave anterior en todos tus clientes.</p><label>API key generada<div class="secret-copy-row"><input id="gateway-generated-key" type="password" readonly autocomplete="off" spellcheck="false"><button id="toggle-gateway-key" class="secondary" type="button" aria-label="Mostrar u ocultar API key">Mostrar</button><button id="copy-gateway-key" class="primary" type="button">Copiar</button></div></label><p id="gateway-key-copy-status" class="inline-status" role="status"></p><div class="dialog-actions"><button type="submit" class="secondary">He guardado la clave</button></div></form></dialog>
   <p id="notice" role="alert" class="notice" hidden></p>
-</main><script src="/static/i18n-fr.js?v=3"></script><script src="/static/i18n.js?v=5"></script><script src="/static/app.js?v=inventory-2"></script></body></html>
+</main><script src="/static/i18n-fr.js?v=3"></script><script src="/static/i18n.js?v=6"></script><script src="/static/app.js?v=model-stream-1"></script></body></html>

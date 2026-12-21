@@ -11,6 +11,7 @@ let models = [];
 let selectedLogModel = "__litellm__";
 let selectedLogDay = new Date().toLocaleDateString("en-CA", {timeZone: "Europe/Madrid"});
 let selectedTestModel = null;
+let quickTestRunning = false;
 let gatewayProcessAlive = false;
 let gatewayRunning = false;
 let gatewayLifecycleBusy = false;
@@ -37,6 +38,7 @@ let currentBenchmark = null;
 let logLoadPromise = null;
 let logLoadSequence = 0;
 let renderedLogKey = "";
+let renderedLogPayload = "";
 let costSnapshot = null;
 let priceModel = null;
 let modelLayout = localStorage.getItem("ia-gateway-model-layout") === "table" ? "table" : "cards";
@@ -66,7 +68,7 @@ const escapeHtml = (value) => String(value ?? "").replace(
 );
 
 /** Single HTTP access point: normalize both JSON errors and plain text. */
-async function api(url, options = {}) {
+async function api(url, options = {}, raw = false) {
   const method = (options.method || "GET").toUpperCase();
   const headers = { "Content-Type": "application/json", "Accept-Language": window.IAGatewayI18n?.language || "es", ...(options.headers || {}) };
   let body = options.body;
@@ -99,6 +101,7 @@ async function api(url, options = {}) {
     } catch { /* The response was plain text; retain rawBody. */ }
     throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
+  if (raw) return response;
   // DELETE commonly returns 204 or 200 with an empty body. Calling
   // response.json() in those cases produced "Unexpected end of JSON input"
   // even though the deletion had completed successfully.
@@ -1121,9 +1124,10 @@ function renderConfiguredModels() {
       <div><b>${escapeHtml(model.default_max_tokens || "Por petición")}</b><small>Salida predeterminada</small></div>
       <div><b>${escapeHtml(model.reasoning_mode === "auto" ? "Según modelo" : model.reasoning_mode === "enabled" ? `Activo · ${model.reasoning_effort || "default"}` : "Desactivado")}</b><small>Razonamiento</small></div>
       <div><b>${escapeHtml(model.parameter_policy === "model_wins" ? "Impone el modelo" : "Puede sustituir el cliente")}</b><small>Parámetros</small></div>
-      <div class="row-actions"><button class="secondary advise-model" data-name="${escapeHtml(model.name)}">Hablar con el asesor</button><button class="secondary edit-model" data-name="${escapeHtml(model.name)}">Editar</button><button class="danger delete-model" data-name="${escapeHtml(model.name)}">Eliminar</button></div>
+      <div class="row-actions"><button class="secondary advise-model" data-name="${escapeHtml(model.name)}">Hablar con el asesor</button><button class="secondary edit-model" data-name="${escapeHtml(model.name)}">Editar</button><button type="button" class="secondary duplicate-model" data-name="${escapeHtml(model.name)}">Duplicar</button><button class="danger delete-model" data-name="${escapeHtml(model.name)}">Eliminar</button></div>
     </article>`).join("") : '<p class="empty">No hay modelos configurados.</p>';
   document.querySelectorAll(".edit-model").forEach((button) => button.onclick = () => beginModelEdit(button.dataset.name));
+  document.querySelectorAll(".duplicate-model").forEach((button) => button.onclick = () => duplicateModel(button));
   document.querySelectorAll(".advise-model").forEach((button) => button.onclick = () => openAdvisor(button.dataset.name, button));
   document.querySelectorAll(".delete-model").forEach((button) => button.onclick = () => confirmDeleteModel(button.dataset.name));
   const options = models.map((model) => `<option value="${escapeHtml(model.name)}">${escapeHtml(model.name)}</option>`).join("");
@@ -1168,7 +1172,8 @@ function currentModelBackend() {
   const providerModel = $("#config-model").value.toLowerCase();
   return configured !== "auto" ? configured
     : preparedClouderaSource?.cloudera_kind === "workbench" ? "workbench"
-      : preparedClouderaSource?.serving_engine || (providerModel.startsWith("ollama/") ? "ollama" : "openai");
+      : preparedClouderaSource?.serving_engine || (/^ollama(?:_chat)?\//.test(providerModel) ? "ollama"
+        : /\/inference\/v1\/?$/.test($("#config-api-base").value.trim()) ? "magnitude" : "openai");
 }
 
 function currentModelIsEmbedding() {
@@ -1187,7 +1192,8 @@ function updateModelParameterContext() {
   generation.setAttribute("aria-disabled", String(generationDisabled));
   generation.querySelectorAll("input, textarea, select").forEach((control) => { control.disabled = generationDisabled; });
   ["#config-top-k", "#config-min-p", "#config-repetition-penalty"].forEach((selector) => {
-    $(selector).disabled = generationDisabled || !supportsProviderSampling;
+    $(selector).disabled = generationDisabled || !(supportsProviderSampling
+      || (backend === "magnitude" && selector === "#config-top-k"));
   });
   $("#config-reasoning-mode").disabled = generationDisabled;
   $("#config-reasoning").disabled = generationDisabled || $("#config-reasoning-mode").value === "disabled";
@@ -1201,6 +1207,7 @@ function updateModelParameterContext() {
     nim: "NIM usa la API OpenAI compatible. Top K, Min P y repetición viajan en extra_body; el thinking se aplica mediante chat_template_kwargs cuando el modelo lo soporta.",
     vllm: "vLLM recibe Top K, Min P y repetición en extra_body. La ventana real sigue limitada por --max-model-len del deployment.",
     ollama: "LiteLLM traduce las opciones compatibles hacia Ollama. Keep alive controla cuánto permanece cargado el modelo.",
+    magnitude: "Magnitude admite Top K y controla el razonamiento con reasoning_effort, según el modelo.",
     openai: "Sólo se envían parámetros OpenAI estándar; las opciones específicas de vLLM/NIM se omiten.",
   };
   $("#model-parameter-hint").textContent = embedding && backend === "workbench"
@@ -1313,6 +1320,23 @@ async function confirmDeleteModel(name) {
   } catch (exception) { showError(exception); }
 }
 
+async function duplicateModel(button) {
+  button.disabled = true;
+  try {
+    const restart = await askRestart();
+    if (restart === null) return;
+    const result = await api(`/api/config/models/${encodeURIComponent(button.dataset.name)}/duplicate?restart=${restart}`,
+      {method: "POST", body: "{}"});
+    await refreshAfterConfigChange(result);
+    beginModelEdit(result.model_name);
+    setInlineStatus("#model-form-status", "Copia creada.");
+  } catch (exception) {
+    showError(exception);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function askRestart() {
   if (!gatewayProcessAlive) return Promise.resolve(false);
   const dialog = $("#restart-dialog");
@@ -1369,7 +1393,7 @@ async function addConfiguredModel(event) {
     default_max_tokens: generationDisabled ? null : optionalNumber("#config-default-max-tokens"),
     temperature: generationDisabled ? null : optionalNumber("#config-temperature"),
     top_p: generationDisabled ? null : optionalNumber("#config-top-p"),
-    top_k: providerSampling && !generationDisabled ? optionalNumber("#config-top-k") : null,
+    top_k: (providerSampling || effectiveBackend === "magnitude") && !generationDisabled ? optionalNumber("#config-top-k") : null,
     min_p: providerSampling && !generationDisabled ? optionalNumber("#config-min-p") : null,
     repetition_penalty: providerSampling && !generationDisabled ? optionalNumber("#config-repetition-penalty") : null,
     frequency_penalty: generationDisabled ? null : optionalNumber("#config-frequency-penalty"),
@@ -1642,7 +1666,7 @@ function renderTestTabs() {
     };
   });
   updateTestHelp();
-  $("#test-button").disabled = !selectedTestModel;
+  $("#test-button").disabled = quickTestRunning || !selectedTestModel;
 }
 
 function updateTestHelp() {
@@ -1740,6 +1764,46 @@ function displayPayload(value) {
   return JSON.stringify(value, null, 2);
 }
 
+function outputText(value, reasoning = false) {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) {
+    const text = value?.text?.value ?? value?.text ?? value?.thinking;
+    return typeof text === "string" ? text : "";
+  }
+  const reasonTypes = new Set(["reasoning", "thinking", "reasoning_text", "summary_text"]);
+  return value.map((part) => {
+    if (typeof part === "string") return reasoning ? "" : part;
+    if (!part || reasonTypes.has(part.type) !== reasoning) return "";
+    return outputText(part);
+  }).join("");
+}
+
+function providerReasoning(message) {
+  const explicit = [message.reasoning_content, message.reasoning, message.thinking]
+    .map((value) => Array.isArray(value) ? value.map((part) => outputText(part)).join("") : outputText(value))
+    .find(Boolean);
+  return explicit || outputText(message.content, true) || "";
+}
+
+function separateOutput(content, reasoning = "") {
+  // Some OpenAI-compatible servers send the initial thought without an
+  // opening tag. Retain all visible text while separating tagged thoughts.
+  const tag = /<\/?(?:think|analysis|reasoning)\s*>/gi;
+  let answer = "", tagged = "", offset = 0;
+  let inside = /^<\//.test(content.match(tag)?.[0] || "");
+  for (const match of content.matchAll(tag)) {
+    const text = content.slice(offset, match.index);
+    if (inside) tagged += text;
+    else answer += text;
+    inside = !match[0].startsWith("</");
+    offset = match.index + match[0].length;
+  }
+  if (inside) tagged += content.slice(offset);
+  else answer += content.slice(offset);
+  return {answer, reasoning: tagged && tagged.trim() !== reasoning.trim()
+    ? [reasoning, tagged].filter(Boolean).join("\n") : reasoning};
+}
+
 function renderKpis(kpis) {
   const cards = [
     ["Peticiones", kpis.requests, "Volumen de la jornada"],
@@ -1764,10 +1828,20 @@ function logTable(rows) {
   return `<div class="log-table-wrap"><table class="log-table"><thead><tr><th>Hora</th><th>Estado</th><th>Origen</th><th>Destino</th><th>Parámetros efectivos</th><th>Pregunta / entrada</th><th>Respuesta / salida</th><th>TTFT</th><th>Total</th><th>Guardrail</th></tr></thead><tbody>${rows.map((log) => {
     const time = madridTime(log.started_at || log.created_at);
     const request = displayPayload(log.request);
-    const response = log.error || displayPayload(log.response);
+    const message = log.response?.choices?.[0]?.message || log.response?.choices?.[0]?.delta;
+    const output = message ? separateOutput(outputText(message.content), providerReasoning(message)) : null;
+    const response = log.error || output?.answer.trim() || displayPayload(log.response);
+    const responseDetail = output ? `
+      ${output.reasoning ? `<div class="log-output-reasoning"><b>Razonamiento</b><pre translate="no">${escapeHtml(output.reasoning)}</pre></div>` : ""}
+      ${output.answer.trim() ? `<b>Respuesta final</b><pre translate="no">${escapeHtml(output.answer)}</pre>` : ""}
+      ${log.error ? `<pre translate="no">${escapeHtml(log.error)}</pre>` : ""}
+      <details data-log-part="raw"><summary>Respuesta original</summary><pre translate="no">${escapeHtml(JSON.stringify(log.response, null, 2))}</pre></details>`
+      : `<pre translate="no">${escapeHtml(response)}</pre>`;
     const guardrail = log.guardrail_status === "warning" ? "Riesgo · continuó" : log.guardrail_status === "safe" ? "Seguro" : log.guardrail_status === "unavailable" ? "No disponible" : "—";
     const parameters = JSON.stringify(log.parameters || {}, null, 2);
-    return `<tr><td class="nowrap">${escapeHtml(time.split(", ").pop())}</td><td><span class="table-status ${log.status}">${log.status === "success" ? "Correcto" : "Error"}</span></td><td>${escapeHtml(log.origin_ip || "—")}</td><td>${escapeHtml(log.provider_ip || "—")}</td><td><details><summary>${escapeHtml(parameters.slice(0, 100))}</summary><pre>${escapeHtml(parameters)}</pre></details></td><td><details><summary>${escapeHtml(request.slice(0, 100))}</summary><pre>${escapeHtml(request)}</pre></details></td><td><details><summary>${escapeHtml(response.slice(0, 100))}</summary><pre>${escapeHtml(response)}</pre></details></td><td class="number">${log.ttft_ms ?? "—"}</td><td class="number">${log.duration_ms ?? "—"}</td><td><span class="guardrail-table ${escapeHtml(log.guardrail_status || "none")}">${guardrail}</span>${log.guardrail_reason ? `<details><summary>Detalle</summary><p>${escapeHtml(log.guardrail_reason)}</p></details>` : ""}</td></tr>`;
+    const identity = escapeHtml(JSON.stringify([log.model, log.id, log.started_at, log.created_at]));
+    const preview = log.error || output?.answer.trim() || output?.reasoning.trim() || response;
+    return `<tr data-log-row="${identity}"><td class="nowrap">${escapeHtml(time.split(", ").pop())}</td><td><span class="table-status ${log.status}">${log.status === "success" ? "Correcto" : "Error"}</span></td><td>${escapeHtml(log.origin_ip || "—")}</td><td>${escapeHtml(log.provider_ip || "—")}</td><td><details data-log-part="parameters"><summary translate="no">${escapeHtml(parameters.slice(0, 100))}</summary><pre translate="no">${escapeHtml(parameters)}</pre></details></td><td><details data-log-part="request"><summary translate="no">${escapeHtml(request.slice(0, 100))}</summary><pre translate="no">${escapeHtml(request)}</pre></details></td><td><details data-log-part="output"><summary translate="no">${escapeHtml(preview.slice(0, 100))}</summary>${responseDetail}</details></td><td class="number">${log.ttft_ms ?? "—"}</td><td class="number">${log.duration_ms ?? "—"}</td><td><span class="guardrail-table ${escapeHtml(log.guardrail_status || "none")}">${guardrail}</span>${log.guardrail_reason ? `<details data-log-part="guardrail"><summary>Detalle</summary><p translate="no">${escapeHtml(log.guardrail_reason)}</p></details>` : ""}</td></tr>`;
   }).join("")}</tbody></table></div>`;
 }
 
@@ -1811,7 +1885,20 @@ async function loadLogs(force = false) {
   $("#download-logs").href = `/api/models/${encodeURIComponent(model)}/logs.xlsx?day=${encodeURIComponent(day)}`;
   const detailTask = api(`/api/models/${encodeURIComponent(model)}/log-details?day=${encodeURIComponent(day)}&limit=250`).then((data) => {
     if (sequence !== logLoadSequence) return;
-    $("#logs").innerHTML = logTable(data.rows);
+    const payload = JSON.stringify(data.rows);
+    if (renderedLogKey !== logKey || renderedLogPayload !== payload) {
+      const container = $("#logs");
+      const openKey = (detail) => JSON.stringify([detail.closest("tr").dataset.logRow, detail.dataset.logPart]);
+      const open = renderedLogKey === logKey
+        ? new Set(Array.from(container.querySelectorAll("details[open][data-log-part]"), openKey))
+        : new Set();
+      const scroll = container.querySelector(".log-table-wrap");
+      const offset = renderedLogKey === logKey ? [scroll?.scrollLeft || 0, scroll?.scrollTop || 0] : [0, 0];
+      container.innerHTML = logTable(data.rows);
+      container.querySelectorAll("details[data-log-part]").forEach((detail) => { detail.open = open.has(openKey(detail)); });
+      container.querySelector(".log-table-wrap")?.scrollTo(...offset);
+      renderedLogPayload = payload;
+    }
     $("#log-detail-summary").textContent = `${data.rows.length} peticiones detalladas · calculando totales de la jornada…`;
     renderedLogKey = logKey;
   });
@@ -1854,47 +1941,144 @@ function readableResult(data) {
   return `Embedding generado correctamente\n\nDimensiones: ${vector.length}\nPrimeros valores: [${preview}${vector.length > 12 ? ", …" : ""}]`;
 }
 
+async function consumeTestEvents(response, onEvent) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error("La conexión terminó antes de completar la respuesta.");
+      buffer += value;
+      let end;
+      while ((end = /\r?\n\r?\n/.exec(buffer))) {
+        const data = buffer.slice(0, end.index).split(/\r?\n/)
+          .filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+        buffer = buffer.slice(end.index + end[0].length);
+        if (data === "[DONE]") return;
+        if (data) onEvent(JSON.parse(data));
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 async function runTest() {
   /** Traverse browser → FastAPI → LiteLLM → provider and measure total time. */
-  if (!selectedTestModel) return;
+  if (!selectedTestModel || quickTestRunning) return;
+  quickTestRunning = true;
   // Freeze the selected alias for the complete request. The user may click a
   // different tab while a slow model is responding, but the result, latency,
   // and log tab must continue to refer to the model that was actually called.
   const testedModel = selectedTestModel;
   const model = models.find((item) => item.name === testedModel);
   const button = $("#test-button");
+  const cancel = $("#test-cancel");
   const result = $("#test-result");
+  const progress = $("#test-progress");
+  const speed = $("#test-rate");
+  const reasoningPanel = $("#test-reasoning");
+  const reasoningText = reasoningPanel.querySelector("pre");
+  const answerText = result.querySelector(".test-answer pre");
+  const controller = new AbortController();
   button.disabled = true;
   button.textContent = "Enviando…";
-  result.hidden = true;
+  result.hidden = false;
+  reasoningPanel.hidden = true;
+  reasoningText.textContent = answerText.textContent = $("#test-time").textContent = "";
+  $("#test-result-model").textContent = testedModel;
+  speed.hidden = true;
+  progress.textContent = "Esperando al modelo…";
+  cancel.hidden = false;
+  cancel.onclick = () => controller.abort();
   selectedLogModel = testedModel;
   renderLogTabs();
   const started = performance.now();
+  let first = null, last = null, emitted = "", thought = "", usage, frame = 0, bulk = false;
+  let estimatedChars = 0;
+  const tokenRate = () => {
+    if (bulk || first === null || last === first) return;
+    const seconds = Math.max(0.001, (last - first) / 1000);
+    const count = usage ?? Math.ceil(estimatedChars / 4);
+    speed.textContent = `${usage == null ? "≈ " : ""}${(count / seconds).toFixed(1)} tok/s`;
+    speed.hidden = false;
+  };
+  const renderOutput = () => {
+    const output = separateOutput(emitted, thought);
+    reasoningText.textContent = output.reasoning;
+    reasoningPanel.hidden = !output.reasoning.trim();
+    answerText.textContent = output.answer;
+    estimatedChars = output.reasoning.trim().length + output.answer.trim().length;
+    tokenRate();
+  };
   const sendingTimer = window.setInterval(() => {
     const seconds = Math.max(1, Math.round((performance.now() - started) / 1000));
-    button.textContent = `Enviando… ${seconds} s · esperando primera respuesta`;
+    $("#test-time").textContent = `${seconds} s`;
   }, 1000);
   try {
-    const data = await api(`/api/models/${encodeURIComponent(testedModel)}/test`, {
+    const response = await api(`/api/models/${encodeURIComponent(testedModel)}/test?stream=true`, {
       method: "POST",
       body: JSON.stringify({ prompt: $("#test-prompt").value }),
-    });
+      signal: controller.signal,
+    }, true);
+    const complete = (data) => {
+      bulk = true;
+      const message = data.mode === "chat" ? data.result?.choices?.[0]?.message : null;
+      if (message) {
+        emitted = outputText(message.content);
+        thought = providerReasoning(message);
+      } else {
+        emitted = readableResult(data);
+      }
+      renderOutput();
+    };
+    if (response.headers.get("content-type")?.includes("text/event-stream")) {
+      await consumeTestEvents(response, (event) => {
+        if (event.error) throw new Error(
+          `${event.status ? `HTTP ${event.status} · ` : ""}${event.error.message
+            || (typeof event.error === "string" ? event.error : JSON.stringify(event.error))}`);
+        if (event.result) { complete(event); return; }
+        const count = event.usage?.completion_tokens ?? event.usage?.output_tokens;
+        if (Number.isInteger(count) && count >= 0) usage = count;
+        const delta = event.choices?.[0]?.delta || {};
+        const text = outputText(delta.content);
+        const reasoning = providerReasoning(delta);
+        if (text || reasoning) {
+          last = performance.now();
+          if (first === null) {
+            first = last;
+            progress.textContent = "Recibiendo respuesta…";
+          }
+          emitted += text;
+          thought += reasoning;
+        }
+        if (!frame) frame = requestAnimationFrame(() => { frame = 0; renderOutput(); });
+      });
+    } else {
+      complete(await response.json());
+    }
     const elapsedMs = Math.round(performance.now() - started);
-    result.querySelector("pre").textContent = readableResult(data);
+    window.clearInterval(sendingTimer);
     $("#test-time").textContent = `${elapsedMs} ms`;
-    result.hidden = false;
+    progress.textContent = bulk ? "Respuesta recibida sin streaming." : "Prueba completada.";
     // A user-triggered test is the only trustworthy and cost-visible remote
     // latency measurement. Never probe every remote model on page load.
     if (model && !model.provider_model.startsWith("ollama/")) {
       remoteLatencies.set(testedModel, { latency_ms: elapsedMs });
-      await loadModelResources();
+      loadModelResources().catch(showError);
     }
     window.setTimeout(() => loadLogs().catch(showError), 500);
   } catch (exception) {
-    showError(exception);
+    progress.textContent = controller.signal.aborted ? "Prueba cancelada." : "Prueba interrumpida.";
+    if (!controller.signal.aborted) showError(exception);
   } finally {
+    if (frame) { cancelAnimationFrame(frame); renderOutput(); }
     window.clearInterval(sendingTimer);
-    button.disabled = false;
+    cancel.hidden = true;
+    cancel.onclick = null;
+    quickTestRunning = false;
+    button.disabled = !selectedTestModel;
     button.textContent = "Enviar prueba";
   }
 }
@@ -2097,6 +2281,7 @@ $("#config-backend").onchange = updateModelParameterContext;
 $("#config-compatibility").onchange = updateModelParameterContext;
 $("#config-reasoning-mode").onchange = updateModelParameterContext;
 $("#config-model").oninput = updateModelParameterContext;
+$("#config-api-base").oninput = updateModelParameterContext;
 $("#save-yaml").onclick = saveYaml;
 $("#validate-yaml").onclick = () => validateYaml().catch(() => {});
 $("#yaml-import-file").onchange = () => {

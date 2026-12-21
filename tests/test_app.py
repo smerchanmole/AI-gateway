@@ -127,6 +127,67 @@ def test_quick_test_propagates_external_ip_to_litellm(monkeypatch, client):
     assert calls[0][1]["headers"]["Authorization"] == "Bearer sk-quick-test"
 
 
+def test_quick_test_relays_chat_reasoning_and_usage(monkeypatch, client):
+    class Upstream(dashboard.httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"OK"}}],"usage":{"completion_tokens":9}}\n\n'
+            yield b'data: [DONE]\n\n'
+
+    def mock(request):
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer sk-stream"
+        data = json.loads(request.content)
+        assert data["model"] == "modelo" and data["stream"] is True
+        assert data["stream_options"] == {"include_usage": True}
+        return dashboard.httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Upstream())
+
+    monkeypatch.setattr(dashboard.manager, "models", lambda: [{
+        "name": "modelo", "enabled": True, "mode": "chat", "provider_model": "openai/local",
+    }])
+    monkeypatch.setattr(dashboard.manager, "is_running", lambda: True)
+    monkeypatch.setattr(dashboard.manager, "active_model_names", lambda: ["modelo"])
+    monkeypatch.setattr(dashboard.manager, "litellm_api_key", lambda: "sk-stream")
+    client_class = dashboard.httpx.AsyncClient
+    monkeypatch.setattr(dashboard.httpx, "AsyncClient",
+                        lambda **opts: client_class(transport=dashboard.httpx.MockTransport(mock), **opts))
+    with client.stream("POST", "/api/models/modelo/test?stream=true", json={"prompt": "hola"}) as response:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        lines = list(response.iter_lines())[::2]
+    assert '"reasoning_content":"think"' in lines[0]
+    assert '"content":"OK"' in lines[1]
+    assert '"completion_tokens":9' in lines[1]
+    assert lines[2] == "data: [DONE]"
+
+
+@pytest.mark.parametrize(("provider", "base", "backend", "expected"), [
+    ("openai/gpt-5.2", "", "auto", {"reasoning_effort": "none"}),
+    ("openai/gpt-4o", "", "auto", {}),
+    ("openai/Qwen/local", "http://127.0.0.1:10100/inference/v1", "auto",
+     {"reasoning_effort": "none", "allowed_openai_params": ["reasoning_effort"]}),
+    ("ollama/qwen3", "", "auto", {"reasoning_effort": "none"}),
+    ("openai/qwen3", "https://local.example/v1", "vllm",
+     {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}),
+])
+def test_disabled_reasoning_translates_by_backend(provider, base, backend, expected):
+    params = dashboard._model_entry(dashboard.ModelCreate(
+        model_name="test", model=provider, api_base=base, backend_profile=backend,
+        reasoning_mode="disabled",
+    ))["litellm_params"]
+    assert {key: params[key] for key in ("reasoning_effort", "allowed_openai_params", "extra_body")
+            if key in params} == expected
+
+
+def test_magnitude_supports_documented_sampling_extension():
+    params = dashboard._model_entry(dashboard.ModelCreate(
+        model_name="test", model="openai/local-qwen", api_base="http://127.0.0.1:10100/inference/v1",
+        reasoning_mode="enabled", reasoning_effort="high", top_k=20,
+    ))["litellm_params"]
+    assert params["reasoning_effort"] == "high"
+    assert params["extra_body"]["top_k"] == 20
+
+
 def test_manual_token_renewal_records_controlled_error(monkeypatch, client):
     recorded = []
 
@@ -539,9 +600,9 @@ def test_remote_latency_is_only_measured_by_an_explicit_model_test():
     assert "if (gatewayProcessAlive) await loadRemoteLatencies();" not in javascript
     assert "if (gatewayProcessAlive && remoteLatencies.size === 0) await loadRemoteLatencies();" not in javascript
     run_test = javascript.split("async function runTest()", 1)[1].split('$("#gateway-button")', 1)[0]
-    assert run_test.index("selectedLogModel = testedModel;") < run_test.index("const data = await api(")
+    assert run_test.index("selectedLogModel = testedModel;") < run_test.index("const response = await api(")
     assert "remoteLatencies.set(testedModel" in run_test
-    assert "esperando primera respuesta" in run_test
+    assert "Esperando al modelo" in run_test
     assert 'api("/api/model-health")' in javascript
 
 
@@ -716,6 +777,7 @@ def test_guided_vllm_profile_serializes_capacity_sampling_and_reasoning(monkeypa
         "dashboard_backend_profile": "vllm",
         "dashboard_compatibility_profile": "cloudera_1_5_5_sp3",
         "dashboard_reasoning_mode": "enabled",
+        "dashboard_reasoning_effort": "high",
         "dashboard_context_window": 32768,
         "max_input_tokens": 28672,
         "max_output_tokens": 4096,

@@ -75,6 +75,8 @@ The control plane also performs one lightweight availability check every five mi
 
 Use **Quick test** for a real end-to-end request through the same public alias used by clients. Chat aliases receive a user message; embedding aliases receive text and must return a non-empty vector. This is different from the pre-save contract test: Quick test verifies the currently loaded router, while the contract test validates a candidate configuration before it is allowed into that router.
 
+Streaming chat tests display provider reasoning and final text separately, with a cancel action and live output tokens per second. A rate prefixed with `≈` uses an approximate text-derived token count when provider usage is not yet available. The final count uses completion usage when returned by LiteLLM. Embeddings and the original Workbench Model Service are tested without streaming. The logs show the reasoning actually returned to LiteLLM, the final answer and the original response; expanded entries stay open during automatic refresh. Private reasoning that a provider does not return cannot be shown.
+
 Disabling an alias changes runtime state without deleting its YAML definition. Adding, editing, deleting, or changing topology requires a LiteLLM restart; credential renewal does not.
 
 ### Configuration
@@ -593,6 +595,8 @@ Never put a secret value directly in `config.yaml`. Use an environment reference
 
 The advanced editor validates YAML structure, duplicate aliases, fallbacks, guardrail references, and environment references before saving. Export/import is available at the bottom of the Configuration page. Imports are validated before atomically replacing the configuration.
 
+Use **Duplicate** next to **Edit** to make a new alias with `_copia` appended (or `_copia_2`, etc.). The copy shares the upstream deployment and credential reference but has its own alias, logs and budget. Editing the copy still requires a contract test.
+
 ### Per-model capacity and generation profiles
 
 The guided editor separates parameters by responsibility so a request option is not confused with a deployment limit:
@@ -601,9 +605,11 @@ The guided editor separates parameters by responsibility so a request option is 
 |---|---|---|
 | Total context window and maximum output capacity | `model_info.max_input_tokens` / `max_output_tokens` plus dashboard metadata | Declares the capacity LiteLLM should use for routing. It does not increase a vLLM `--max-model-len`, NIM engine limit, or Triton model configuration. |
 | Default output, temperature, Top P, penalties, seed and stop sequences | `litellm_params` | Default OpenAI-compatible generation behaviour for this deployment. |
-| Top K, Min P and repetition penalty | `litellm_params.extra_body` | Provider extensions used only by vLLM, NIM, Ollama and the Workbench adapter. |
-| Reasoning mode | standard `reasoning_effort`, plus backend-specific `extra_body` | Workbench receives `enable_thinking`; vLLM, NIM and explicitly configured Cloudera Workbench Apps receive `chat_template_kwargs.enable_thinking`. Unsupported ordinary OpenAI backends do not receive this extension. |
+| Top K, Min P and repetition penalty | Backend-specific provider parameters | vLLM, NIM and Workbench use `extra_body`. Ollama receives native sampling options; Magnitude supports Top K through its OpenAI-compatible API. |
+| Reasoning mode | `reasoning_effort` or model-template settings | OpenAI/Magnitude use a compatible effort value; Ollama's native adapter maps effort to `think`. Workbench receives `enable_thinking`; vLLM, NIM and Cloudera Workbench Apps receive `chat_template_kwargs.enable_thinking`. Not every model can turn reasoning off. |
 | Timeout, retries and maximum parallel requests | `litellm_params` | Operational protection and per-deployment router concurrency. The Workbench-oriented presets use zero retries to avoid overlapping requests leaving a replica busy. |
+
+Magnitude is detected from the [standard `/inference/v1` base URL](https://github.com/magnitudedev/magnitude/blob/main/docs/api/overview.mdx). Select **Magnitude** explicitly if that URL is rewritten by a reverse proxy. Use the exact provider model ID returned by its models endpoint, with the LiteLLM `openai/` prefix in the dashboard.
 
 The `Cloudera AI 1.5.5 SP3` compatibility profile enforces the current Workbench adapter's safe default-output ceiling of 512 tokens. This ceiling is intentionally separate from the model's declared context capacity. The raw Triton OIP profile rejects OpenAI generation controls because tensor shapes, batching, scheduling, warmup and TensorRT-LLM engine limits belong to the Cloudera deployment or Triton `config.pbtxt`.
 

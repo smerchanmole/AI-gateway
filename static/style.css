@@ -504,6 +504,13 @@ textarea:focus, select:focus { outline: 2px solid var(--cyan); border-color: tra
 .test-result { margin-top: 17px; overflow: hidden; border: 1px solid var(--line); border-radius: 13px; background: rgba(0, 0, 0, 0.18); }
 .result-head { justify-content: space-between; padding: 9px 13px; color: var(--muted); background: rgba(255, 255, 255, 0.04); font-size: 11px; }
 .test-result pre { padding: 15px; }
+.test-result h3 { margin: 0; padding: 12px 15px 0; font-size: .82rem; }
+.test-result pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.test-reasoning, .log-output-reasoning { border-inline-start: 2px solid #22d3ee; background: rgba(34, 211, 238, .07); }
+.log-output-reasoning { padding-inline-start: 8px; margin-block-end: 8px; }
+.test-stream-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 15px; border-top: 1px solid var(--line); font-size: .82rem; }
+.test-stream-footer strong { font-variant-numeric: tabular-nums; color: var(--text); }
 
 .config-grid { display: grid; grid-template-columns: minmax(320px, 0.82fr) minmax(420px, 1.18fr); gap: 16px; }
 /* 4. Configuration: CRUD, guardrail, Cloudera integration, and advanced YAML. */
